@@ -72,6 +72,40 @@ local function changedApproachContext(record, frame, class, x, y, melee)
         or changedApproachGeometry(record, frame, class, x, y)
 end
 
+-- The route may span several owner focuses, but only time spent on each
+-- actual actor counts toward that actor's own failed approach.
+local function pauseFocusAttempt()
+    local attempt = state.approach and state.approach.focusAttempt
+    if attempt then attempt.activeAt = nil end
+end
+
+local function focusAttempt(route, frame, id, class, x, y)
+    state.focusAttempts = state.focusAttempts or {}
+    local attempt = state.focusAttempts[id]
+    if not attempt or changedApproachGeometry(attempt, frame, class, x, y) then
+        attempt = {class=class, x=x, y=y, ownerX=frame.ownerX, ownerY=frame.ownerY,
+            closestX=frame.petX, closestY=frame.petY, elapsed=0}
+        state.focusAttempts[id] = attempt
+    end
+    if route.focusAttempt ~= attempt then
+        pauseFocusAttempt()
+        route.focusAttempt = attempt
+    end
+    attempt.activeAt = attempt.activeAt or frame.now
+    return attempt
+end
+
+local function observeFocusAttempt(attempt, frame, x, y)
+    if distance(frame.petX, frame.petY, x, y)
+        < distance(attempt.closestX, attempt.closestY, x, y) then
+        attempt.closestX, attempt.closestY, attempt.elapsed = frame.petX, frame.petY, 0
+    elseif frame.now >= attempt.activeAt then
+        attempt.elapsed = attempt.elapsed + frame.now - attempt.activeAt
+    end
+    attempt.activeAt = frame.now
+    return attempt.elapsed
+end
+
 -- The client uses floored Euclidean distance for the manual skill range.
 local function skillDistance(x, y, a, b)
     return math.floor(math.sqrt((a - x)^2 + (b - y)^2))
@@ -129,12 +163,63 @@ local function cast(pet, level, skill, target, frame, manualSource, sp, lowPet, 
         if submitted then state.manualObservation = {source=manualSource, target=target, sp=beforeSp, at=now} end
     end
     if submitted then
+        pauseFocusAttempt()
         state.castAt, state.sawCastMotion = now, false
         state.needBasic, state.attackAt = true, nil
         state.interruptedApproach = frame.motion == MOTION_MOVE and state.approach or nil
         return true
     end
     return false
+end
+
+local function tryRecovery(pet, frame)
+    local sp = GetV(9, pet)
+    local lowPet, petHP, petMaxHP = hpBelow(pet, recovery.petHp)
+    local lowOwner, ownerHP, ownerMaxHP = hpBelow(frame.owner, recovery.hp)
+    if (lowPet or lowOwner) and type(sp) == "number" and sp >= recovery.sp
+        and ready(frame.now, state.blessingAt, recovery.delay) then
+        state.blessingAt = frame.now
+        state.needBasic, state.attackAt = true, nil
+        local health
+        if log and log.recordSkill then health = {petHP, petMaxHP, ownerHP, ownerMaxHP} end
+        local submitted = cast(pet, lowPet and recovery.petLevel or recovery.level, 8014, pet,
+            frame, nil, sp, lowPet, lowOwner, nil, health)
+        return submitted, sp, lowPet, lowOwner, true
+    end
+    return false, sp, lowPet, lowOwner, false
+end
+
+local function controlMotor(pet, frame, action)
+    if action.order == 9 then
+        MoveToOwner(pet)
+    elseif action.order == 2 or action.order == 6 then
+        Move(pet, frame.petX, frame.petY)
+    else
+        if action.order == 1 and state.groundMove then state.groundMove.progressAt = frame.now end
+        Move(pet, action.x, action.y)
+    end
+end
+
+local function controlCastBusy(frame, deferred)
+    return deferred and deferred.submitted and frame.motion == 8
+        and not ready(frame.now, deferred.at, APPROACH_RETRY_MS)
+end
+
+local function issueControl(pet, frame, action, allowPrayer, keepCasting, previousDeferred)
+    if keepCasting and controlCastBusy(frame, previousDeferred) then
+        action.at, action.submitted = previousDeferred.at, true
+        state.deferredControl = action
+        return
+    end
+    if allowPrayer and ready(frame.now, state.blessingAt, recovery.delay) then
+        local submitted, _, _, _, attempted = tryRecovery(pet, frame)
+        if attempted then
+            action.at, action.submitted = frame.now, submitted
+            state.deferredControl = action
+            return
+        end
+    end
+    controlMotor(pet, frame, action)
 end
 
 local function engagementLimit(id, class, ownerTarget, canRoam, ownerDistance)
@@ -171,7 +256,9 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
     local sameRetries = state.sameLandingRetries or {}
     state.sameLandingRetries = sameRetries
     local failedProbes = state.failedProbes
-    local visibleRetries = (next(sameRetries) or (failedProbes and next(failedProbes))) and {}
+    local focusAttempts = state.focusAttempts
+    local visibleRetries = (next(sameRetries) or (failedProbes and next(failedProbes))
+        or (focusAttempts and next(focusAttempts))) and {}
     local meleeOwnerThreat, meleePetThreat = 45, 47 -- after dungeon and manual targets
     local ownerClass = monster(ownerTarget, pet, frame.owner)
     if ownerClass then
@@ -207,9 +294,13 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
             local blocked = state.blocked[id]
             local retry = sameRetries[id]
             local failedProbe = failedProbes and failedProbes[id]
-            if retry or failedProbe then visibleRetries[id] = true end
+            local attempt = focusAttempts and focusAttempts[id]
+            if retry or failedProbe or attempt then visibleRetries[id] = true end
             if failedProbe and cell(x, y) and changedApproachGeometry(failedProbe, frame, class, x, y) then
                 failedProbes[id] = nil
+            end
+            if attempt and cell(x, y) and changedApproachGeometry(attempt, frame, class, x, y) then
+                focusAttempts[id] = nil
             end
             -- A delayed approach can put the pet in melee after we stopped chasing.
             if blocked and cell(x, y) and changedApproachContext(blocked, frame, class, x, y, melee) then
@@ -222,12 +313,23 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                 local dungeonPriority = dungeon[class]
                 local priority = dungeonPriority
                 local range = distance(frame.petX, frame.petY, x, y)
+                local nativeRecoveryPending = not failedProbe or not failedProbe.recoveryUsed
+                    or (not failedProbe.exactRecoveryUsed and not failedProbe.exactRecoveryCancelled)
+                    or failedProbe.recovering
+                if blocked and blocked.nativeFocusStall and nativeRecoveryPending
+                    and id == ownerTarget and not dungeonPriority and not state.manual and not state.manualSkill
+                    and ownerDistance > 0 and ownerDistance <= 2 and range > melee then
+                    -- Keep the ordinary same-tile block; only offer the owner return.
+                    supportFocus = {id=id, class=class, x=x, y=y, nativeBlocked=blocked}
+                end
                 if state.manualSkill and id == state.manualSkill.target then priority = 5
                 elseif not priority then
                     local victim = GetV(5, id)
                     if id == state.manual then priority = 20
                     elseif id == ownerTarget then
-                        if range <= melee or canChaseFocus then priority = 44 end
+                        -- Aggregate stalled pursuit yields nearby retaliation;
+                        -- a different reachable owner focus remains eligible.
+                        priority = (range <= melee or canChaseFocus) and 44 or 48
                     elseif range <= melee and victim == frame.owner then priority = meleeOwnerThreat
                     elseif range <= melee and victim == pet then priority = meleePetThreat
                     elseif not hasOwnerFocus then
@@ -241,11 +343,12 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                     priority = boss[class] and priority - 1 or 20
                 end
                 -- A timed-out field approach can recover if the client later finds a usable stance.
-                local blockedField = blocked and not dungeonPriority and (priority == 44 or priority == 60)
+                local ownerFocusPriority = priority == 44 or priority == 48
+                local blockedField = blocked and not dungeonPriority and (ownerFocusPriority or priority == 60)
                 local reservedInRange = state.manualSkill and id == state.manualSkill.target
                     and state.manualSkill.waitingCooldown
                 local needsLanding = range > melee
-                    and (priority == ACTIVE_FIELD_PRIORITY or priority == 44 or blockedField
+                    and (priority == ACTIVE_FIELD_PRIORITY or ownerFocusPriority or blockedField
                         or (dungeonPriority and (not boss[class] or id ~= state.manual)) or reservedInRange)
                 local eligible = priority and (not state.returning or range <= melee)
                 if diag and eligible then diag.eligible = diag.eligible + 1 end
@@ -257,7 +360,7 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                     if needsLanding then
                         local rawX, rawY
                         a, b, rawX, rawY = meleeLanding(frame, id, x, y, melee, limit)
-                        if not a and priority == 44 then
+                        if not a and ownerFocusPriority and not (supportFocus and supportFocus.nativeBlocked) then
                             supportFocus = {id=id, class=class, x=x, y=y, nativeX=rawX, nativeY=rawY}
                         elseif not a and priority == ACTIVE_FIELD_PRIORITY and not ownerClass
                             and (not supportFocus or (supportFocus.neutral and (id == neutralContext
@@ -286,10 +389,12 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                             if a and (a ~= blocked.landingX or b ~= blocked.landingY) then
                                 state.blocked[id], blocked = nil, nil
                                 sameRetries[id] = nil
+                                if focusAttempts then focusAttempts[id] = nil end
                             elseif blocked.confirmLanding and not used then
                                 -- Confirm the same lost tile on a later scan before restarting the walk.
                                 if a and confirmed then
                                     state.blocked[id], blocked = nil, nil
+                                    if focusAttempts then focusAttempts[id] = nil end
                                 else
                                     blocked.validAt = a and (blocked.validAt or frame.now) or nil
                                 end
@@ -336,6 +441,11 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                 if not visibleRetries[id] then failedProbes[id] = nil end
             end
         end
+        if focusAttempts and frame.refreshed then
+            for id in pairs(focusAttempts) do
+                if not visibleRetries[id] then focusAttempts[id] = nil end
+            end
+        end
     end
     if frame.refreshed and state.focusSupport and not supportVisible then
         state.focusSupport = nil
@@ -343,6 +453,7 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
     if bestSameRecovery then
         -- Only the final selected target consumes its budget. Keep it across subsequent re-blocking.
         state.blocked[best], sameRetries[best] = nil, bestSameRecovery
+        if focusAttempts then focusAttempts[best] = nil end
     end
     -- Keep an unresolved neutral encounter pinned while its geometry is unchanged.
     -- Do not cycle across several native-rejected monsters after one failed walk.
@@ -359,7 +470,7 @@ local function stopFocusSupport()
     local support = state.focusSupport
     if support then
         if support.probing then support.probeOutcome = "stop" end
-        support.moving, support.probing = nil, nil
+        support.moving, support.probing, support.recovering = nil, nil, nil
     end
 end
 
@@ -387,9 +498,68 @@ local function observeProbe(route, frame, x, y)
     return not probeExpired(route, frame.now)
 end
 
+local function beginFocusProbe(pet, frame, focus, route)
+    local now = frame.now
+    route.probeUsed, route.probeAt, route.progressAt = true, now, now
+    route.probeWalking, route.probeMotion = nil, frame.motion == MOTION_MOVE
+    route.probeClosest = distance(frame.petX, frame.petY, focus.x, focus.y)
+    local ok, result = pcall(Attack, pet, focus.id)
+    if not ok then route.probeResult = "error"
+    elseif result == nil then route.probeResult = "nil"
+    elseif type(result) == "number" or type(result) == "boolean" then
+        route.probeResult = diagnosticValue(result)
+    else route.probeResult = "other" end
+    route.probeOutcome = ok and "sent" or "error"
+    if not ok or state.blocked[focus.id] or (state.sameLandingRetries and state.sameLandingRetries[focus.id]) then
+        rememberFailedProbe(route)
+    end
+    if ok then route.probing = true end
+    return ok
+end
+
+local function recoverFailedFocus(pet, frame, focus, route, melee, ownerMoved)
+    local now = frame.now
+    local ownerDistance = distance(frame.petX, frame.petY, frame.ownerX, frame.ownerY)
+    local recoveryEligible = route.failedWalk and not focus.neutral and not ownerMoved
+        and frame.ownerX == route.ownerX and frame.ownerY == route.ownerY
+        and ownerDistance > 0 and ownerDistance <= 2
+        and distance(frame.petX, frame.petY, focus.x, focus.y) > melee
+    if route.recoveryUsed and not route.exactRecoveryCancelled then
+        if not recoveryEligible then
+            route.recovering, route.exactRecoveryCancelled = nil, true
+        elseif not route.recovering and not route.exactRecoveryUsed then
+            -- Local defense may have interrupted the one follow. Observe
+            -- the same focus again without resending that follow.
+            route.recovering = true
+            route.recoveryClosest, route.recoveryProgressAt = ownerDistance, now
+        elseif route.recovering then
+            if ownerDistance < route.recoveryClosest then
+                route.recoveryClosest, route.recoveryProgressAt = ownerDistance, now
+            elseif ready(now, route.recoveryProgressAt, WALL_RETURN_TIMEOUT_MS) then
+                if route.exactRecoveryUsed then
+                    route.recovering = nil
+                else
+                    route.exactRecoveryUsed, route.recoveryProgressAt = true, now
+                    Move(pet, frame.ownerX, frame.ownerY)
+                    return true
+                end
+            end
+        end
+    elseif recoveryEligible and not route.recoveryUsed then
+        -- A failed focus walk can leave the pet just outside attack range but
+        -- inside ordinary follow distance. One native follow may recover it.
+        route.recoveryUsed, route.recovering = true, true
+        route.recoveryClosest, route.recoveryProgressAt = ownerDistance, now
+        MoveToOwner(pet)
+        return true
+    end
+    return false
+end
+
 -- Only a genuine owner focus or eligible active neutral rejected for a melee landing can reach this fallback.
--- Probe native Attack first; only then ask the game to walk to one adjacent cell.
-local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam)
+-- A known raw monster tile can be tried immediately. If that walk actually
+-- stalls, try one native Attack before the bounded owner return.
+local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam, ownerMoved)
     local focus = state.focusCandidate
     if not focus or state.manual or state.manualSkill or state.returning or (focus.neutral and not canRoam) then
         stopFocusSupport()
@@ -401,13 +571,24 @@ local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam)
         if prior and changedApproachGeometry(prior, frame, focus.class, focus.x, focus.y) then
             state.failedProbes[focus.id], prior = nil, nil
         end
+        local nativeBlocked = focus.nativeBlocked
         route = prior or {id=focus.id, class=focus.class, x=focus.x, y=focus.y,
-            ownerX=frame.ownerX, ownerY=frame.ownerY}
-        route.probing, route.moving = nil, nil
+            ownerX=nativeBlocked and nativeBlocked.ownerX or frame.ownerX,
+            ownerY=nativeBlocked and nativeBlocked.ownerY or frame.ownerY}
+        route.probing, route.moving, route.recovering = nil, nil, nil
         state.focusSupport = route
     end
     route.neutral = focus.neutral
     local now = frame.now
+    if focus.nativeBlocked then
+        route.failedWalk = true
+        if not route.moveKind then
+            route.moveKind = "native_stall"
+            route.moveX, route.moveY = focus.nativeBlocked.landingX, focus.nativeBlocked.landingY
+        end
+        rememberFailedProbe(route)
+        return recoverFailedFocus(pet, frame, focus, route, melee, ownerMoved)
+    end
     if route.probing then
         if observeProbe(route, frame, focus.x, focus.y) then return true end
         route.probing = nil
@@ -421,35 +602,32 @@ local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam)
         end
         if remaining == 0 or ready(now, route.progressAt, FOCUS_STALL_MS) then
             route.moving = nil
-            if remaining > 0 then rememberFailedProbe(route) end
+            if remaining > 0 then
+                route.failedWalk = true
+                rememberFailedProbe(route)
+                if route.moveKind == "target" and route.probeOutcome == "skip" and not route.probeUsed
+                    and monster(focus.id, pet, frame.owner) == focus.class then
+                    local x, y = GetV(V_POSITION, focus.id)
+                    if x == focus.x and y == focus.y and beginFocusProbe(pet, frame, focus, route) then
+                        return true
+                    end
+                end
+            end
         else
             return true
         end
     end
-    if not selectedNow or route.moveUsed then return false end
+    if route.moveUsed then
+        return recoverFailedFocus(pet, frame, focus, route, melee, ownerMoved)
+    end
+    if not selectedNow then return false end
     local rawTargetGoal = focus.nativeX == focus.x and focus.nativeY == focus.y
     if not route.probeUsed and rawTargetGoal then
         -- The client has already supplied a legal navigation goal.
         route.probeOutcome, route.probeResult = "skip", "target"
     elseif not route.probeUsed then
-        route.probeUsed, route.probeAt, route.progressAt = true, now, now
-        route.probeWalking, route.probeMotion = nil, frame.motion == MOTION_MOVE
-        route.probeClosest = distance(frame.petX, frame.petY, focus.x, focus.y)
         route.moveKind = nil
-        local ok, result = pcall(Attack, pet, focus.id)
-        if not ok then route.probeResult = "error"
-        elseif result == nil then route.probeResult = "nil"
-        elseif type(result) == "number" or type(result) == "boolean" then
-            route.probeResult = diagnosticValue(result)
-        else route.probeResult = "other" end
-        route.probeOutcome = ok and "sent" or "error"
-        if not ok or state.blocked[focus.id] or (state.sameLandingRetries and state.sameLandingRetries[focus.id]) then
-            rememberFailedProbe(route)
-        end
-        if ok then
-            route.probing = true
-            return true
-        end
+        if beginFocusProbe(pet, frame, focus, route) then return true end
     end
     local skillX, skillY = GetV(V_POSITION_APPLY_SKILLATTACKRANGE, focus.id, CAPRICE, 5)
     local a, b = skillX, skillY
@@ -482,7 +660,7 @@ local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam)
     local blocked = state.blocked[focus.id]
     if blocked and blocked.landingX == a and blocked.landingY == b then
         -- This exact walk already failed through the ordinary native route.
-        route.moveKind = "same"
+        route.moveKind, route.failedWalk = "same", true
         rememberFailedProbe(route)
         return false
     end
@@ -493,6 +671,7 @@ local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam)
 end
 
 local function clearCombat()
+    pauseFocusAttempt()
     state.target, state.approach, state.attackAt, state.needBasic = nil, nil, nil, nil
     state.snapshot, state.manualSkill = nil, nil
     state.proactive, state.wallReturn, state.followProgress = nil, nil, nil
@@ -506,12 +685,15 @@ local function startWallReturn(ownerDistance)
     end
 end
 
-local function followWithoutTarget(pet, frame, ownerDistance, ownerMoved)
+local function followWithoutTarget(pet, frame, ownerDistance, ownerMoved, closeFocusReturn, ownerTarget)
     local now = frame.now
+    local priorRecovery = ownerTarget and state.failedProbes and state.failedProbes[ownerTarget]
+    local sameOwnerRecovery = priorRecovery and priorRecovery.recoveryUsed
+        and priorRecovery.ownerX == frame.ownerX and priorRecovery.ownerY == frame.ownerY
     local followNeeded = ownerDistance > 2 or state.returning
     if state.active and ownerDistance > 2 then state.returning = true end
     local progress = state.followProgress
-    local watchForStall = not state.active or progress or ownerDistance >= FIELD_LEASH - 1
+    local watchForStall = not state.active or progress or ownerDistance >= FIELD_LEASH - 1 or closeFocusReturn
     if watchForStall and ownerDistance > 1 and (followNeeded or progress) then
         followNeeded = true
         if not progress then
@@ -520,6 +702,9 @@ local function followWithoutTarget(pet, frame, ownerDistance, ownerMoved)
         elseif ownerMoved or ownerDistance < progress.closest then
             -- Moving sideways across the leash is not progress toward the owner.
             progress.closest, progress.at = ownerDistance, now
+        end
+        if closeFocusReturn and sameOwnerRecovery and priorRecovery.exactRecoveryUsed then
+            progress.triedExact = true
         end
         if ownerDistance <= MANUAL_LEASH and not state.wallReturn and not progress.triedExact
             and ready(now, progress.at, WALL_RETURN_TIMEOUT_MS) then
@@ -534,16 +719,40 @@ local function followWithoutTarget(pet, frame, ownerDistance, ownerMoved)
             state.followProgress = state.followProgress or {closest=ownerDistance, at=now}
             state.followProgress.triedExact = true
             wallReturn.sentAt, state.followMoveAt = now, now
+            -- The same failed owner focus has one exact return budget across
+            -- ordinary recall and the near-owner recovery sequence.
+            if sameOwnerRecovery then
+                if priorRecovery.exactRecoveryUsed then
+                    state.wallReturn = nil
+                    return
+                end
+                priorRecovery.exactRecoveryUsed, priorRecovery.exactRecoveryCancelled = true, true
+                priorRecovery.recovering = nil
+            end
             Move(pet, frame.ownerX, frame.ownerY)
         end
     elseif followNeeded and ready(now, state.followMoveAt, APPROACH_RETRY_MS) then
         state.followMoveAt = now
-        MoveToOwner(pet)
+        if not (closeFocusReturn and sameOwnerRecovery) then MoveToOwner(pet) end
     end
 end
 
 local function isOwnerFocus(target, class, ownerTarget)
     return class and not dungeon[class] and target == ownerTarget and target ~= state.manual
+end
+
+local function visibleOwnerFieldFocus(pet, frame, actors, target)
+    local class = monster(target, pet, frame.owner)
+    if not class or dungeon[class] or state.manual or state.manualSkill or type(actors) ~= "table" then
+        return false
+    end
+    for _, id in pairs(actors) do
+        if id == target then
+            local x, y = GetV(V_POSITION, target)
+            return cell(x, y) and distance(frame.ownerX, frame.ownerY, x, y) <= ENGAGEMENT_LEASH
+        end
+    end
+    return false
 end
 
 local function manualTargetWithinLeash(pet, frame, actors, freshlyRequested)
@@ -554,7 +763,7 @@ local function manualTargetWithinLeash(pet, frame, actors, freshlyRequested)
         return false
     end
     -- Give a new order until the next valid visibility scan to appear in the actor list.
-    if freshlyRequested or not frame.refreshed then return true end
+    if freshlyRequested or not frame.refreshed or type(actors) ~= "table" or next(actors) == nil then return true end
     for _, actor in pairs(actors or {}) do
         if actor == target then return true end
     end
@@ -620,6 +829,29 @@ local function run(pet, frame, actors)
     if log and order and order ~= NONE_CMD then
         state.lastReceivedOrder, state.lastReceivedAt = order, now
     end
+    if order and order ~= NONE_CMD and order ~= 9 then state.followAt = nil end
+    local control = order == 2 or order == 6 or order == 9 or (order == 1 and cell(cmd[2], cmd[3]))
+    local previousControl = state.controlInput
+    local continuousControl = control and previousControl and now >= previousControl.at and now - previousControl.at < 500
+    local sameControl = continuousControl and order == previousControl.order
+        and (order ~= 1 or (cmd[2] == previousControl.x and cmd[3] == previousControl.y))
+    state.controlInput = control and {order=order, x=cmd[2], y=cmd[3], at=now} or nil
+    -- Conservative policy: only a redundant stop already at rest or follow already
+    -- within native follow distance can yield its motor slot to a due Prayer.
+    local allowControlPrayer = sameControl and ((order == 2 or order == 6) and frame.motion == MOTION_STAND
+        or (order == 9 and distance(frame.petX, frame.petY, frame.ownerX, frame.ownerY) <= 2))
+    local keepControlCast = sameControl
+    local previousDeferred = state.deferredControl
+    state.deferredControl = nil
+    if previousDeferred and (not order or order == NONE_CMD or
+        (order == 1 and previousDeferred.order == 1 and cmd[2] == previousDeferred.x and cmd[3] == previousDeferred.y)) then
+        if controlCastBusy(frame, previousDeferred) then
+            state.deferredControl = previousDeferred
+        else
+            controlMotor(pet, frame, previousDeferred)
+        end
+        return
+    end
     if order ~= 1 then state.groundInput = nil end
     if order == 1 and cell(cmd[2], cmd[3]) then
         local x, y = cmd[2], cmd[3]
@@ -633,10 +865,10 @@ local function run(pet, frame, actors)
                 local range = distance(frame.petX, frame.petY, x, y)
                 if range > 0 then
                     state.groundMove = {x=x, y=y, closest=range, progressAt=now}
-                    Move(pet, x, y)
+                    issueControl(pet, frame, {order=order,x=x,y=y}, allowControlPrayer, keepControlCast, previousDeferred)
                     return
                 elseif frame.motion == MOTION_MOVE then
-                    Move(pet, x, y)
+                    issueControl(pet, frame, {order=order,x=x,y=y}, allowControlPrayer, keepControlCast, previousDeferred)
                     return
                 end
             end
@@ -644,15 +876,18 @@ local function run(pet, frame, actors)
     elseif order == 2 or order == 6 then
         clearCombat()
         state.manual, state.hold = nil, true
-        Move(pet, frame.petX, frame.petY)
+        issueControl(pet, frame, {order=order,x=frame.petX,y=frame.petY}, allowControlPrayer, keepControlCast, previousDeferred)
         return
     elseif order == 9 then
         if state.followAt and now >= state.followAt and now - state.followAt < 500 then
             state.active = not state.active
+            state.followAt = nil
+        else
+            state.followAt = now
         end
         clearCombat()
-        state.followAt, state.manual, state.hold = now, nil, nil
-        MoveToOwner(pet)
+        state.manual, state.hold = nil, nil
+        issueControl(pet, frame, {order=order}, allowControlPrayer, keepControlCast, previousDeferred)
         return
     elseif order == 3 or order == 7 then
         local to = order == 3 and cmd[2] or cmd[4]
@@ -719,26 +954,16 @@ local function run(pet, frame, actors)
         end
     end
     local ownerDistance = distance(frame.petX, frame.petY, frame.ownerX, frame.ownerY)
-    if state.manual and ownerDistance > FIELD_LEASH then
-        local freshlyRequested = (order == ATTACK_OBJECT_CMD and cmd[2] == state.manual)
-            or (order == SKILL_OBJECT_CMD and cmd[4] == state.manual)
+    local freshlyRequested = state.manual and ((order == ATTACK_OBJECT_CMD and cmd[2] == state.manual)
+        or (order == SKILL_OBJECT_CMD and cmd[4] == state.manual))
+    local usableManualSnapshot = not state.manual or (type(actors) == "table" and next(actors) ~= nil)
+    if state.manual and (ownerDistance > FIELD_LEASH or (frame.refreshed and usableManualSnapshot)) then
         if ownerDistance > MANUAL_LEASH or not manualTargetWithinLeash(pet, frame, actors, freshlyRequested) then
             state.manual, state.manualSkill = nil, nil
         end
     end
-    local sp = GetV(9, pet)
-    local lowPet, petHP, petMaxHP = hpBelow(pet, recovery.petHp)
-    local lowOwner, ownerHP, ownerMaxHP = hpBelow(owner, recovery.hp)
-    local needsHeal = lowPet or lowOwner
-    if needsHeal and type(sp) == "number" and sp >= recovery.sp and ready(now, state.blessingAt, recovery.delay) then
-        state.blessingAt = now
-        state.needBasic, state.attackAt = true, nil
-        local health
-        if log and log.recordSkill then
-            health = {petHP, petMaxHP, ownerHP, ownerMaxHP}
-        end
-        if cast(pet, lowPet and recovery.petLevel or recovery.level, 8014, pet, frame, nil, sp, lowPet, lowOwner, nil, health) then return end
-    end
+    local recoverySubmitted, sp, lowPet, lowOwner = tryRecovery(pet, frame)
+    if recoverySubmitted then return end
     local melee = GetV(4, pet)
     if type(melee) ~= "number" or melee < 1 then melee = 1 end
     local manual = state.manualSkill
@@ -754,13 +979,14 @@ local function run(pet, frame, actors)
             -- Reserve the next safe Caprice slot. During the cooldown, keep ordinary
             -- combat running; the pending request already excludes automatic Caprice.
             manual.waitingCooldown = not ready(now, state.capriceAt, CAPRICE_INTERVAL_MS)
-            if not manual.waitingCooldown then
+            if not manual.waitingCooldown and (usableManualSnapshot or freshlyRequested) then
                 -- Normal attack motion is not busy for manual skill requests.
                 local busy = frame.motion == 8 or (state.castAt and not ready(now, state.castAt, APPROACH_RETRY_MS))
                 if busy then manual.busyAt = manual.busyAt or now end
                 -- Wait for a real cast animation, but do not let stale motion erase the request.
                 if busy and not ready(now, manual.busyAt, MANUAL_CAST_WAIT_MS) then return end
                 manual.attempts = (manual.attempts or 0) + 1
+                pauseFocusAttempt()
                 state.capriceAt, state.needBasic, state.attackAt, state.approach = now, true, nil, nil
                 if cast(pet, manual.level, CAPRICE, manual.target, frame, manual.source, sp, lowPet, lowOwner) then
                     state.manualSkill = nil
@@ -791,13 +1017,26 @@ local function run(pet, frame, actors)
             return
         end
     end
+    local ownerTarget
+    local closeFocusReturn = false
+    if state.returning and ownerDistance == 2 and not ownerMoved
+        and ready(now, state.ownerMovedAt, APPROACH_RETRY_MS) then
+        ownerTarget = GetV(5, owner)
+        closeFocusReturn = visibleOwnerFieldFocus(pet, frame, actors, ownerTarget)
+    end
     local wallReturn = state.wallReturn
     if wallReturn and (ownerDistance == 0 or ownerDistance > MANUAL_LEASH or ownerMoved
         or (wallReturn.sentAt and ready(now, wallReturn.sentAt, WALL_RETURN_TIMEOUT_MS))) then
         state.wallReturn = nil
     end
-    if state.returning and not state.wallReturn and ownerDistance <= 1 then
+    local followProgress = state.followProgress
+    -- Native follow can settle at two cells. Finish a bounded exact recovery
+    -- before allowing a stationary owner's real focus to take over at that range.
+    local returnedToNativeRange = closeFocusReturn and not state.wallReturn and followProgress
+        and followProgress.triedExact and ready(now, followProgress.at, WALL_RETURN_TIMEOUT_MS)
+    if state.returning and not state.wallReturn and (ownerDistance <= 1 or returnedToNativeRange) then
         state.returning, state.snapshot = nil, nil
+        if returnedToNativeRange then state.followProgress = nil end
     end
     local maximumLeash = state.manual and MANUAL_LEASH or ENGAGEMENT_LEASH
     if ownerDistance > maximumLeash then
@@ -807,8 +1046,9 @@ local function run(pet, frame, actors)
         return
     end
 
-    local ownerTarget = GetV(5, owner)
+    ownerTarget = ownerTarget or GetV(5, owner)
     if state.focusSupport and not state.focusSupport.neutral and state.focusSupport.id ~= ownerTarget then
+        if state.focusSupport.recoveryUsed then state.focusSupport.exactRecoveryCancelled = true end
         stopFocusSupport()
         state.focusSupport = nil
     end
@@ -822,6 +1062,7 @@ local function run(pet, frame, actors)
     if class then x, y = GetV(1, state.target) end
     local leash = engagementLimit(state.target, class, ownerTarget, canRoam, ownerDistance)
     local approach = state.approach
+    local focusGuardDue
     if approach and class and cell(x, y) and distance(frame.petX, frame.petY, x, y) > melee then
         local moved = approach.petX ~= frame.petX or approach.petY ~= frame.petY
         if moved then
@@ -840,10 +1081,28 @@ local function run(pet, frame, actors)
         if madeProgress then
             approach.progressAt = now
             approach.closestX, approach.closestY = frame.petX, frame.petY
-        elseif now - approach.progressAt >= stallTimeout then
+        end
+        local aggregateStalled = now - approach.progressAt >= stallTimeout
+        local ownStalled = aggregateStalled
+        if ownerFocus then
+            local attempt = focusAttempt(approach, frame, state.target, class, x, y)
+            ownStalled = observeFocusAttempt(attempt, frame, x, y) >= stallTimeout
+            if aggregateStalled and ready(now, state.focusStalledAt, FOCUS_STALL_MS) then
+                state.focusStalledAt, focusGuardDue = now, true
+            end
+        end
+        if ownStalled then
             local recoverToOwner = (state.proactive and canRoam)
                 or (passiveField and not ownerMoved)
-            state.blocked[state.target] = blockedApproach(frame, class, x, y, approach)
+            local blocked = blockedApproach(frame, class, x, y, approach)
+            local nativeFocusStall = ownerFocus and cell(approach.x, approach.y)
+                and ownerDistance > 0 and ownerDistance <= 2 and not ownerMoved
+                and ready(now, state.ownerMovedAt, APPROACH_RETRY_MS)
+                and not state.manual and not state.manualSkill
+            if nativeFocusStall then blocked.nativeFocusStall = true end
+            local currentNearFocus = nativeFocusStall and (state.target == ownerTarget
+                or visibleOwnerFieldFocus(pet, frame, actors, ownerTarget))
+            state.blocked[state.target] = blocked
             if ownerFocus then state.focusStalledAt = now end
             -- A failed close-range walk cannot invalidate a reserved ranged skill.
             local retained = state.manualSkill and state.manualSkill.waitingCooldown and state.manualSkill
@@ -852,8 +1111,8 @@ local function run(pet, frame, actors)
             if retained then
                 state.manualSkill, state.manual = retained, retained.target
             else
-                state.returning = ownerDistance > 1
-                if recoverToOwner then
+                state.returning = ownerDistance > 1 and not currentNearFocus
+                if recoverToOwner and not currentNearFocus then
                     startWallReturn(ownerDistance)
                     if state.wallReturn then canRoam = false end
                 end
@@ -862,9 +1121,12 @@ local function run(pet, frame, actors)
     end
     local landingX, landingY, selectedNow
     local supportRoute = state.focusSupport
-    local supportArrived = supportRoute and (supportRoute.moving or supportRoute.probing)
+    local recoveryArrived = supportRoute and supportRoute.recovering
+        and distance(frame.petX, frame.petY, supportRoute.x, supportRoute.y) <= melee
+    if recoveryArrived then supportRoute.recovering = nil end
+    local supportArrived = recoveryArrived or (supportRoute and (supportRoute.moving or supportRoute.probing)
         and ((supportRoute.moving and frame.petX == supportRoute.moveX and frame.petY == supportRoute.moveY)
-            or distance(frame.petX, frame.petY, supportRoute.x, supportRoute.y) <= melee)
+            or distance(frame.petX, frame.petY, supportRoute.x, supportRoute.y) <= melee))
     local probeReady = supportRoute and probeExpired(supportRoute, now)
     -- A native walk may finish after its approach timeout but before the next scan.
     -- Revalidate a delayed melee arrival against the same cached actor snapshot.
@@ -878,7 +1140,7 @@ local function run(pet, frame, actors)
         and (state.lastCanRoam == false or ownerStopped)
     state.lastCanRoam = canRoam
     if actors ~= state.snapshot or frame.refreshed or ownerTarget ~= state.ownerTarget
-        or resumeAcquisition or supportArrived or blockedFocusArrived or probeReady
+        or resumeAcquisition or supportArrived or blockedFocusArrived or probeReady or focusGuardDue
         or (state.proactive and not canRoam)
         or (state.target and (not cell(x, y) or ownerDistance > leash
             or distance(frame.ownerX, frame.ownerY, x, y) > leash)) then
@@ -914,6 +1176,7 @@ local function run(pet, frame, actors)
         state.extendedTarget = leash == ENGAGEMENT_LEASH and target or nil
         if not target and lostRoam and previousClass then startWallReturn(ownerDistance) end
         if state.target ~= target then
+            pauseFocusAttempt()
             state.target, state.attackAt = target, nil
             if supportRoute and supportRoute.moving and target == supportRoute.id
                 and landingX == supportRoute.moveX and landingY == supportRoute.moveY then
@@ -929,10 +1192,11 @@ local function run(pet, frame, actors)
         end
     end
     if not class or not cell(x, y) then
+        pauseFocusAttempt()
         state.needBasic, state.approach = nil, nil
-        if assistBlockedFocus(pet, frame, melee, selectedNow, canRoam) then return end
+        if assistBlockedFocus(pet, frame, melee, selectedNow, canRoam, ownerMoved) then return end
         if ownerDistance > FIELD_LEASH then state.returning = true end
-        followWithoutTarget(pet, frame, ownerDistance, ownerMoved)
+        followWithoutTarget(pet, frame, ownerDistance, ownerMoved, closeFocusReturn, ownerTarget)
         return
     end
     local range = distance(frame.petX, frame.petY, x, y)
@@ -953,15 +1217,19 @@ local function run(pet, frame, actors)
         if cast(pet, 5, CAPRICE, state.target, frame, nil, sp, lowPet, lowOwner) then return end
     end
     if range <= melee then
+        pauseFocusAttempt()
         state.approach = nil
         if ready(now, state.attackAt, 250) then
             Attack(pet, state.target)
             state.attackAt, state.needBasic = now, nil
             if state.failedProbes then state.failedProbes[state.target] = nil end
+            if state.focusAttempts then state.focusAttempts[state.target] = nil end
             local support = state.focusSupport
             if support and support.id == state.target and (support.neutral or state.target == ownerTarget) then
                 -- A real in-range attack after reaching the target completes the one-walk encounter.
                 support.moveUsed, support.probeUsed = nil, nil
+                support.failedWalk, support.recoveryUsed, support.recovering = nil, nil, nil
+                support.exactRecoveryUsed, support.exactRecoveryCancelled = nil, nil
             end
         end
         return
@@ -973,6 +1241,11 @@ local function run(pet, frame, actors)
         state.approach = route
     end
     route.ownerFocus = ownerFocus
+    if ownerFocus then
+        focusAttempt(route, frame, state.target, class, x, y)
+    else
+        pauseFocusAttempt()
+    end
     local a, b
     if manualTarget then a, b = manual.landingX, manual.landingY end
     if not a then
@@ -1010,17 +1283,20 @@ local function describeCombat(now)
     local rejected = selection and (selection.path or selection.other) or "-"
     local scanAge = selection and diagnosticValue(now - selection.at) or "-"
     local support = state.focusSupport
+    local recoveryDetail = support and (support.exactRecoveryUsed and "exact"
+        or support.recoveryUsed and "follow") or "-"
     local probeDetail = support and support.probeOutcome
         and support.probeOutcome .. "/" .. (support.probeResult or "-") or "-"
     local supportDetail = support and support.moveKind and table.concat({support.moveKind,
         diagnosticValue(support.nativeX), diagnosticValue(support.nativeY),
         diagnosticValue(support.skillX), diagnosticValue(support.skillY),
         diagnosticValue(support.moveX), diagnosticValue(support.moveY)}, "/") or "-"
-    return string.format("hold=%d manual=%s target=%s focus=%s blocked=%s ret=%d exact=%d active=%d cmd=%s/%s route=%s probe=%s scan=%s reject=%s scan_age=%s support=%s",
+    if support and support.recoveryUsed then supportDetail = supportDetail .. "/follow" end
+    return string.format("hold=%d manual=%s target=%s focus=%s blocked=%s ret=%d exact=%d active=%d cmd=%s/%s route=%s recovery=%s probe=%s scan=%s reject=%s scan_age=%s support=%s",
         state.hold and 1 or 0, tostring(state.manual or "-"), tostring(state.target or "-"),
         tostring(focus or "-"), blockedRoute,
         state.returning and 1 or 0, state.wallReturn and 1 or 0, state.active and 1 or 0,
-        tostring(state.lastReceivedOrder or "-"), tostring(orderAge), route, probeDetail, scan, rejected, scanAge, supportDetail)
+        tostring(state.lastReceivedOrder or "-"), tostring(orderAge), route, recoveryDetail, probeDetail, scan, rejected, scanAge, supportDetail)
 end
 
 return {
