@@ -1,5 +1,27 @@
 # Olympia — Changelog / 更新紀錄
 
+## v1.0.2 — 2026-12-21
+
+### 繁體中文
+
+- **護衛模式預設啟用。** 辨識正鎖定主人的可見魔物，優先接敵並普攻。主人沒有受到攻擊時，果凍仍可以協助主人已鎖定的魔物、反擊自身威脅和執行副本目標。未交戰的中立魔物留待主動狩獵模式處理。
+- **多目標護衛。** 沒有固定魔物數量上限，沿用野外 12 格及副本 8 格有效範圍。若目標持續鎖定主人，累積約 3 秒有效近戰護衛時間後可讓其他合格目標接替，之後再輪回。仇恨轉移以遊戲回報的目標變更判定，實際效果取決於遊戲。
+- **主動與護衛分離。** 單次 `Alt+T` 為跟隨，不到 0.5 秒的兩次跟隨指令切換模式，每兩次為一組。主動模式可自動狩獵並優先主人已鎖定的魔物。重新載入 AI 時回到護衛模式。
+- **共用技能循環。** 護衛也能正常接續普攻與善變，維持善變 Lv.5、2.85 秒、SP ≥ 200、祈福原有血線及 3 秒間隔。切換模式清除舊目標及追擊進度，保留技能冷卻及已失敗路徑的重試紀錄。
+- **診斷。** 選用 LOG 增加 `mode_switch` 事件，可確認當時是護衛或主動模式。常規魔物掃描仍約 334 毫秒。
+
+此版完成 86/86 項離線專項測試及兩種模式的歷史回歸對照，已安裝於開發端。實際仇恨轉移、卡位與遊戲長時間運行效果仍待玩家回報。v1.0.0 與 v1.0.1 保留供還原。
+
+### English
+
+- **Bodyguard mode by default.** Prioritizes visible monsters currently targeting the owner and engages them with normal attacks. With no owner threat, Vanilmirth can assist the owner's selected monster, retaliate against its own attackers and handle dungeon objectives. Neutral hunting is available in active mode.
+- **Multiple threats.** There is no fixed target count cap. The existing 12-cell field and 8-cell dungeon ranges apply. After about three seconds of accumulated in-melee guarding time without an observed target change, another eligible threat can take a turn. Actual aggro transfer depends on the game.
+- **Separate active hunting and bodyguard modes.** Press `Alt+T` once to follow or twice in under 0.5 seconds to toggle modes, one toggle per pair. Active hunting prioritizes the owner's target and can engage neutral monsters. Reloading the AI defaults to bodyguard.
+- **Shared combat cycle.** Bodyguard retains normal attacks and Caprice Lv.5, the 2.85-second cooldown and SP ≥ 200, plus the existing HP-based Chaotic Blessings and 3-second interval. Switching mode clears old target and pursuit state while retaining skill cooldowns and consumed path failure budgets.
+- **Diagnostics.** Optional logging records a `mode_switch` event identifying the current mode. Regular actor scanning remains approximately 334 ms.
+
+Passed 86/86 focused offline tests and historical regression comparisons for both modes. Installed on the development host. In-game aggro transfer, terrain behavior and prolonged operation remain subject to player testing. v1.0.0 and v1.0.1 remain available for rollback.
+
 ## v1.0.1 — 2026-12-20
 
 ### 繁體中文

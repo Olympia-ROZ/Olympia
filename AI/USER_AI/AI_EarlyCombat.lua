@@ -25,7 +25,10 @@ local CAPRICE_INTERVAL_MS = 2850
 local MANUAL_ECHO_MS = 500
 local WALL_RETURN_TIMEOUT_MS = 1000
 local GROUND_MOVE_STALL_MS = 1000
-local ACTIVE_BY_DEFAULT, ACTIVE_FIELD_PRIORITY = true, 70
+local ACTIVE_BY_DEFAULT, ACTIVE_FIELD_PRIORITY = false, 70
+-- Follow twice switches between owner protection and active hunting.
+-- Both modes share movement, ordinary attacks and skill scheduling.
+local BODYGUARD_TURN_MS = 3000
 local state = {blocked = {}, active = ACTIVE_BY_DEFAULT}
 local Move, MoveToOwner, Attack, SkillObject = Move, MoveToOwner, Attack, SkillObject
 local log = PetResummonLog
@@ -226,7 +229,7 @@ local function engagementLimit(id, class, ownerTarget, canRoam, ownerDistance)
     if id and id == state.manual then return MANUAL_LEASH end
     local support = state.focusSupport
     local pursuingNeutral = support and support.neutral and (support.moving or support.probing) and support.id == id
-    if class and not dungeon[class] and (id == ownerTarget
+    if class and not dungeon[class] and (id == ownerTarget or id == state.guardTarget
         or (canRoam and (ownerDistance <= FIELD_LEASH or id == state.extendedTarget or pursuingNeutral))) then
         return ENGAGEMENT_LEASH
     end
@@ -244,10 +247,62 @@ local function rememberSelection(diag, key, reason, id, class, x, y, a, b)
     end
 end
 
+local function guardRecord(id)
+    local turns = state.guardTurns
+    if not turns then
+        turns = {}
+        state.guardTurns = turns
+    end
+    if not turns[id] then turns[id] = {elapsed=0} end
+    return turns[id]
+end
+
+local function guardBetter(id, range, other, otherRange)
+    if not other then return true end
+    local current = state.guardTarget
+    local turns = state.guardTurns
+    local expired = current and turns and turns[current]
+        and turns[current].elapsed >= BODYGUARD_TURN_MS
+    if id == current or other == current then
+        -- Keep the current target until it transfers or spends its actual melee
+        -- turn. An expired target remains eligible when nobody else is available.
+        if id == other then return false end
+        return expired and other == current or (not expired and id == current)
+    end
+    local last = turns and turns[id] and turns[id].lastTurn or -1
+    local otherLast = turns and turns[other] and turns[other].lastTurn or -1
+    if last ~= otherLast then return last < otherLast end
+    return range < otherRange or (range == otherRange and id < other)
+end
+
+local function chooseGuard(id, now)
+    local previous = state.guardTarget
+    if previous and id and previous ~= id and state.guardTurns and state.guardTurns[previous] then
+        local record = state.guardTurns[previous]
+        record.elapsed, record.lastTurn = 0, now
+    end
+    state.guardTarget = id
+    if id then guardRecord(id) end
+end
+
+local function guardSupportAvailable(route, frame, class, x, y, ownerDistance)
+    if not route or changedApproachGeometry(route, frame, class, x, y) then return true end
+    if route.probing or route.moving or route.recovering or not route.moveUsed then return true end
+    -- Retain the existing one-shot deferred probe and bounded owner recovery;
+    -- a spent raw route must not monopolize the remaining guard candidates.
+    if route.moveKind == "target" and route.failedWalk and not route.probeUsed then return true end
+    return route.failedWalk and ownerDistance > 0 and ownerDistance <= 2
+        and (not route.recoveryUsed or (not route.exactRecoveryUsed and not route.exactRecoveryCancelled))
+end
+
 local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, ownerDistance)
     local best, rank, nearest
     local bestLandingX, bestLandingY, bestLimit, bestSameRecovery
+    local bestGuard, bestProtected, bestLocal
     local supportFocus, supportRange, neutralContext, supportVisible
+    local guardSupport, guardSupportRange
+    local bodyguard = not state.active
+    local guardVisible = bodyguard and state.guardTurns and {}
     local priorNeutral = state.focusSupport and state.focusSupport.neutral
         and (state.focusSupport.moveUsed or state.focusSupport.probeUsed)
         and state.focusSupport or nil
@@ -291,6 +346,21 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                 neutralContext = id
             end
             local limit = engagementLimit(id, class, ownerTarget, canRoam, ownerDistance)
+            local dungeonPriority = dungeon[class]
+            local victim, victimRead
+            local protected = id == state.manual or (state.manualSkill and id == state.manualSkill.target)
+                or dungeonPriority == 10
+            local guarding
+            if bodyguard then
+                if guardVisible then guardVisible[id] = true end
+                if not protected and not state.manual and not state.manualSkill
+                    and ownerDistance <= ENGAGEMENT_LEASH and cell(x, y)
+                    and distance(frame.ownerX, frame.ownerY, x, y) <= ENGAGEMENT_LEASH then
+                    victim, victimRead = GetV(5, id), true
+                    guarding = victim == frame.owner
+                    if guarding and not dungeonPriority then limit = ENGAGEMENT_LEASH end
+                end
+            end
             local blocked = state.blocked[id]
             local retry = sameRetries[id]
             local failedProbe = failedProbes and failedProbes[id]
@@ -310,22 +380,30 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                 sameRetries[id], retry = nil, nil
             end
             if ownerDistance <= limit and cell(x, y) and distance(frame.ownerX, frame.ownerY, x, y) <= limit then
-                local dungeonPriority = dungeon[class]
                 local priority = dungeonPriority
                 local range = distance(frame.petX, frame.petY, x, y)
                 local nativeRecoveryPending = not failedProbe or not failedProbe.recoveryUsed
                     or (not failedProbe.exactRecoveryUsed and not failedProbe.exactRecoveryCancelled)
                     or failedProbe.recovering
                 if blocked and blocked.nativeFocusStall and nativeRecoveryPending
-                    and id == ownerTarget and not dungeonPriority and not state.manual and not state.manualSkill
+                    and (id == ownerTarget or guarding) and not dungeonPriority and not state.manual and not state.manualSkill
                     and ownerDistance > 0 and ownerDistance <= 2 and range > melee then
                     -- Keep the ordinary same-tile block; only offer the owner return.
-                    supportFocus = {id=id, class=class, x=x, y=y, nativeBlocked=blocked}
+                    local candidate = {id=id, class=class, x=x, y=y, nativeBlocked=blocked}
+                    if guarding then
+                        if guardBetter(id, range, guardSupport and guardSupport.id, guardSupportRange) then
+                            guardSupport, guardSupportRange = candidate, range
+                        end
+                    elseif id == ownerTarget then
+                        supportFocus = candidate
+                    end
                 end
                 if state.manualSkill and id == state.manualSkill.target then priority = 5
                 elseif not priority then
-                    local victim = GetV(5, id)
+                    if not victimRead then victim = GetV(5, id) end
                     if id == state.manual then priority = 20
+                    elseif guarding then
+                        priority = (range <= melee or canChaseFocus) and 44 or 48
                     elseif id == ownerTarget then
                         -- Aggregate stalled pursuit yields nearby retaliation;
                         -- a different reachable owner focus remains eligible.
@@ -352,15 +430,33 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                         or (dungeonPriority and (not boss[class] or id ~= state.manual)) or reservedInRange)
                 local eligible = priority and (not state.returning or range <= melee)
                 if diag and eligible then diag.eligible = diag.eligible + 1 end
-                if (not blocked or needsLanding) and eligible
-                    and (not best or priority < rank or (priority == rank and
-                    (id == state.target or (best ~= state.target and
-                    (range < nearest or (range == nearest and id < best)))))) then
+                local preferred = not best
+                if best and priority then
+                    if guarding and bestGuard then
+                        preferred = guardBetter(id, range, best, nearest)
+                    elseif guarding then
+                        preferred = not bestProtected and not (bestLocal and priority == 48)
+                    elseif bestGuard then
+                        preferred = protected or (rank == 48 and range <= melee and victim == pet)
+                    else
+                        preferred = priority < rank or (priority == rank and
+                            (id == state.target or (best ~= state.target and
+                            (range < nearest or (range == nearest and id < best)))))
+                    end
+                end
+                if (not blocked or needsLanding) and eligible and preferred then
                     local a, b, moving, sameRecovery
                     if needsLanding then
                         local rawX, rawY
                         a, b, rawX, rawY = meleeLanding(frame, id, x, y, melee, limit)
-                        if not a and ownerFocusPriority and not (supportFocus and supportFocus.nativeBlocked) then
+                        if not a and guarding and not dungeonPriority
+                            and guardSupportAvailable(failedProbe, frame, class, x, y, ownerDistance)
+                            and not (guardSupport and guardSupport.id == id and guardSupport.nativeBlocked)
+                            and guardBetter(id, range, guardSupport and guardSupport.id, guardSupportRange) then
+                            guardSupport, guardSupportRange =
+                                {id=id, class=class, x=x, y=y, nativeX=rawX, nativeY=rawY}, range
+                        elseif not a and ownerFocusPriority and id == ownerTarget
+                            and not (supportFocus and supportFocus.nativeBlocked) then
                             supportFocus = {id=id, class=class, x=x, y=y, nativeX=rawX, nativeY=rawY}
                         elseif not a and priority == ACTIVE_FIELD_PRIORITY and not ownerClass
                             and (not supportFocus or (supportFocus.neutral and (id == neutralContext
@@ -418,6 +514,8 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                     end
                     if not blocked and (not needsLanding or a or moving) then
                         best, rank, nearest = id, priority, range
+                        bestGuard, bestProtected = guarding, protected
+                        bestLocal = range <= melee and (victim == frame.owner or victim == pet)
                         bestLandingX, bestLandingY, bestLimit, bestSameRecovery = a, b, limit, sameRecovery
                         if needsLanding and not a then bestLandingX = false end
                     end
@@ -450,6 +548,41 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
     if frame.refreshed and state.focusSupport and not supportVisible then
         state.focusSupport = nil
     end
+    if frame.refreshed and guardVisible then
+        for id in pairs(state.guardTurns) do
+            if not guardVisible[id] then state.guardTurns[id] = nil end
+        end
+    end
+    local chosenGuard = bestGuard and best or nil
+    local supportRoute = state.focusSupport
+    local continuingGuardSupport
+    if guardSupport and guardSupport.id == state.guardTarget and supportRoute
+        and supportRoute.id == guardSupport.id and not bestProtected then
+        local fairAttempt = supportRoute.fairFrom and (not bestLocal or best == supportRoute.fairFrom)
+        if supportRoute.moving then
+            local remaining = distance(frame.petX, frame.petY, supportRoute.moveX, supportRoute.moveY)
+            continuingGuardSupport = fairAttempt or remaining < supportRoute.closest
+                or (supportRoute.progressAt > supportRoute.sentAt
+                    and not ready(frame.now, supportRoute.progressAt, FOCUS_STALL_MS))
+        elseif supportRoute.probing then
+            local remaining = distance(frame.petX, frame.petY, guardSupport.x, guardSupport.y)
+            continuingGuardSupport = fairAttempt or remaining < supportRoute.probeClosest
+                or (supportRoute.probeWalking and supportRoute.progressAt > supportRoute.probeAt
+                    and not ready(frame.now, supportRoute.progressAt, FOCUS_STALL_MS))
+        end
+    end
+    local expiredGuard = bestGuard and best == state.guardTarget and state.guardTurns
+        and state.guardTurns[best] and state.guardTurns[best].elapsed >= BODYGUARD_TURN_MS
+    if guardSupport and not bestProtected
+        and ((not bestGuard and not bestLocal) or continuingGuardSupport
+            or (expiredGuard and guardSupport.id ~= best)) then
+        -- A genuine owner attacker with a remaining bounded path option may
+        -- replace an unrelated lower-priority target. Immediate retaliation
+        -- and critical/manual orders still take precedence.
+        if expiredGuard and guardSupport.id ~= best then guardSupport.fairFrom = best end
+        chosenGuard, supportFocus = guardSupport.id, guardSupport
+        best, rank, bestLandingX, bestLandingY, bestLimit, bestSameRecovery = nil, nil, nil, nil, nil, nil
+    end
     if bestSameRecovery then
         -- Only the final selected target consumes its budget. Keep it across subsequent re-blocking.
         state.blocked[best], sameRetries[best] = nil, bestSameRecovery
@@ -462,7 +595,7 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
     end
     if diag then state.selectionDiag = diag end
     return best, bestLandingX, bestLandingY, rank == ACTIVE_FIELD_PRIORITY, bestLimit,
-        not best and supportFocus or nil
+        not best and supportFocus or nil, chosenGuard
 end
 
 local function stopFocusSupport()
@@ -470,6 +603,13 @@ local function stopFocusSupport()
     local support = state.focusSupport
     if support then
         if support.probing then support.probeOutcome = "stop" end
+        if support.fairFrom and (support.moving or support.probing) then
+            -- A higher-priority action may interrupt the fair turn before its
+            -- deadline. Preserve whatever native command has already been sent;
+            -- a later rotation cannot replay an interrupted identical request.
+            state.failedProbes = state.failedProbes or {}
+            state.failedProbes[support.id] = support
+        end
         support.moving, support.probing, support.recovering = nil, nil, nil
     end
 end
@@ -579,6 +719,7 @@ local function assistBlockedFocus(pet, frame, melee, selectedNow, canRoam, owner
         state.focusSupport = route
     end
     route.neutral = focus.neutral
+    route.fairFrom = focus.fairFrom or route.fairFrom
     local now = frame.now
     if focus.nativeBlocked then
         route.failedWalk = true
@@ -772,6 +913,8 @@ end
 
 local function run(pet, frame, actors)
     local now, owner = frame.now, frame.owner
+    local previousGuardAt, previousGuardTarget = state.guardActiveAt, state.guardActiveTarget
+    state.guardActiveAt, state.guardActiveTarget = nil, nil
     local ownerStopped = state.ownerMotion == MOTION_MOVE and type(frame.ownerMotion) == "number"
         and frame.ownerMotion ~= MOTION_MOVE
     local ownerMoved = state.ownerX and (state.ownerX ~= frame.ownerX or state.ownerY ~= frame.ownerY)
@@ -879,13 +1022,23 @@ local function run(pet, frame, actors)
         issueControl(pet, frame, {order=order,x=frame.petX,y=frame.petY}, allowControlPrayer, keepControlCast, previousDeferred)
         return
     elseif order == 9 then
-        if state.followAt and now >= state.followAt and now - state.followAt < 500 then
+        local toggled = state.followAt and now >= state.followAt and now - state.followAt < 500
+        if toggled then
             state.active = not state.active
             state.followAt = nil
         else
             state.followAt = now
         end
         clearCombat()
+        if toggled then
+            -- Discard the old mode's current target/turn, while retaining the
+            -- shared cooldowns and already consumed path failure budgets.
+            state.guardTarget, state.guardTurns = nil, nil
+            state.guardActiveAt, state.guardActiveTarget = nil, nil
+            state.focusSupport = nil
+            state.returning = distance(frame.petX, frame.petY, frame.ownerX, frame.ownerY) > 2 or nil
+            if log then log.mark("mode_switch", "mode=" .. (state.active and "active" or "bodyguard")) end
+        end
         state.manual, state.hold = nil, nil
         issueControl(pet, frame, {order=order}, allowControlPrayer, keepControlCast, previousDeferred)
         return
@@ -1022,7 +1175,7 @@ local function run(pet, frame, actors)
     if state.returning and ownerDistance == 2 and not ownerMoved
         and ready(now, state.ownerMovedAt, APPROACH_RETRY_MS) then
         ownerTarget = GetV(5, owner)
-        closeFocusReturn = visibleOwnerFieldFocus(pet, frame, actors, ownerTarget)
+        closeFocusReturn = visibleOwnerFieldFocus(pet, frame, actors, state.guardTarget or ownerTarget)
     end
     local wallReturn = state.wallReturn
     if wallReturn and (ownerDistance == 0 or ownerDistance > MANUAL_LEASH or ownerMoved
@@ -1047,20 +1200,21 @@ local function run(pet, frame, actors)
     end
 
     ownerTarget = ownerTarget or GetV(5, owner)
-    if state.focusSupport and not state.focusSupport.neutral and state.focusSupport.id ~= ownerTarget then
+    local focusTarget = state.guardTarget or ownerTarget
+    if state.focusSupport and not state.focusSupport.neutral and state.focusSupport.id ~= focusTarget then
         if state.focusSupport.recoveryUsed then state.focusSupport.exactRecoveryCancelled = true end
         stopFocusSupport()
         state.focusSupport = nil
     end
     local canRoam = state.active and not state.returning and ready(now, state.ownerMovedAt, APPROACH_RETRY_MS)
-    if state.proactive and not canRoam and ownerDistance > 2 and not monster(ownerTarget, pet, owner) then
+    if state.proactive and not canRoam and ownerDistance > 2 and not monster(focusTarget, pet, owner) then
         state.returning = true
     end
     if type(actors) ~= "table" then actors = state.snapshot or {} end
     local class = monster(state.target, pet, owner)
     local x, y
     if class then x, y = GetV(1, state.target) end
-    local leash = engagementLimit(state.target, class, ownerTarget, canRoam, ownerDistance)
+    local leash = engagementLimit(state.target, class, focusTarget, canRoam, ownerDistance)
     local approach = state.approach
     local focusGuardDue
     if approach and class and cell(x, y) and distance(frame.petX, frame.petY, x, y) > melee then
@@ -1100,8 +1254,8 @@ local function run(pet, frame, actors)
                 and ready(now, state.ownerMovedAt, APPROACH_RETRY_MS)
                 and not state.manual and not state.manualSkill
             if nativeFocusStall then blocked.nativeFocusStall = true end
-            local currentNearFocus = nativeFocusStall and (state.target == ownerTarget
-                or visibleOwnerFieldFocus(pet, frame, actors, ownerTarget))
+            local currentNearFocus = nativeFocusStall and (state.target == focusTarget
+                or visibleOwnerFieldFocus(pet, frame, actors, focusTarget))
             state.blocked[state.target] = blocked
             if ownerFocus then state.focusStalledAt = now end
             -- A failed close-range walk cannot invalidate a reserved ranged skill.
@@ -1130,7 +1284,7 @@ local function run(pet, frame, actors)
     local probeReady = supportRoute and probeExpired(supportRoute, now)
     -- A native walk may finish after its approach timeout but before the next scan.
     -- Revalidate a delayed melee arrival against the same cached actor snapshot.
-    local blockedFocus = not state.target and state.blocked[ownerTarget]
+    local blockedFocus = not state.target and state.blocked[focusTarget]
     local nearBlockedFocus = blockedFocus
         and distance(frame.petX, frame.petY, blockedFocus.x, blockedFocus.y) <= melee
     local blockedFocusArrived = nearBlockedFocus and not blockedFocus.arrivalChecked
@@ -1146,10 +1300,19 @@ local function run(pet, frame, actors)
             or distance(frame.ownerX, frame.ownerY, x, y) > leash)) then
         state.snapshot, state.ownerTarget = actors, ownerTarget
         if state.manual and not monster(state.manual, pet, owner) then state.manual = nil end
-        local target, proactive, focusCandidate
+        local target, proactive, focusCandidate, chosenGuard
         local lostRoam = canRoam and state.proactive and state.approach
-        target, landingX, landingY, proactive, leash, focusCandidate =
+        target, landingX, landingY, proactive, leash, focusCandidate, chosenGuard =
             selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, ownerDistance)
+        if not state.active then
+            chooseGuard(chosenGuard, now)
+            focusTarget = state.guardTarget or ownerTarget
+            if supportRoute and not supportRoute.neutral and supportRoute.id ~= focusTarget then
+                if supportRoute.recoveryUsed then supportRoute.exactRecoveryCancelled = true end
+                stopFocusSupport()
+                state.focusSupport, supportRoute = nil, nil
+            end
+        end
         selectedNow = true
         local previousClass = class
         class = monster(target, pet, owner)
@@ -1159,10 +1322,10 @@ local function run(pet, frame, actors)
         if supportRoute and supportRoute.probing and state.focusCandidate and landingX
             and target == supportRoute.id and class and cell(x, y)
             and not state.manual and not state.manualSkill and not state.returning
-            and (target == ownerTarget or canRoam)
+            and (target == focusTarget or canRoam)
             and not changedApproachContext(supportRoute, frame, class, x, y, melee) then
             if observeProbe(supportRoute, frame, x, y) and supportRoute.probeWalking then
-                state.focusCandidate.neutral = target ~= ownerTarget
+                state.focusCandidate.neutral = target ~= focusTarget
                 supportRoute.neutral = state.focusCandidate.neutral
                 return
             end
@@ -1183,9 +1346,9 @@ local function run(pet, frame, actors)
                 -- A native stance may confirm a walk already sent by the fallback.
                 state.approach = {x=landingX, y=landingY, sentAt=supportRoute.sentAt, progressAt=now,
                     petX=frame.petX, petY=frame.petY, closestX=frame.petX, closestY=frame.petY,
-                    ownerFocus=isOwnerFocus(target, class, ownerTarget)}
+                    ownerFocus=isOwnerFocus(target, class, focusTarget)}
             elseif not (previousClass and state.approach and state.approach.ownerFocus
-                and isOwnerFocus(target, class, ownerTarget)) then
+                and isOwnerFocus(target, class, focusTarget)) then
                 state.approach = nil
             end
             if target then state.needBasic = true end
@@ -1196,7 +1359,7 @@ local function run(pet, frame, actors)
         state.needBasic, state.approach = nil, nil
         if assistBlockedFocus(pet, frame, melee, selectedNow, canRoam, ownerMoved) then return end
         if ownerDistance > FIELD_LEASH then state.returning = true end
-        followWithoutTarget(pet, frame, ownerDistance, ownerMoved, closeFocusReturn, ownerTarget)
+        followWithoutTarget(pet, frame, ownerDistance, ownerMoved, closeFocusReturn, focusTarget)
         return
     end
     local range = distance(frame.petX, frame.petY, x, y)
@@ -1207,9 +1370,10 @@ local function run(pet, frame, actors)
     stopFocusSupport()
     if not state.wallReturn then state.followProgress = nil end
 
-    local ownerFocus = isOwnerFocus(state.target, class, ownerTarget)
+    local ownerFocus = isOwnerFocus(state.target, class, focusTarget)
     manual = state.manualSkill
     local manualTarget = manual and manual.target == state.target
+    local guarding = not state.active and state.target == state.guardTarget and not state.manual and not manual
     if range <= melee and lowPet == false and lowOwner == false and not state.needBasic and not manual
         and not skipAutoCaprice[class] and (not dungeon[class] or boss[class])
         and type(sp) == "number" and sp >= 200 and ready(now, state.capriceAt, CAPRICE_INTERVAL_MS) then
@@ -1219,15 +1383,24 @@ local function run(pet, frame, actors)
     if range <= melee then
         pauseFocusAttempt()
         state.approach = nil
+        if guarding then
+            local record = guardRecord(state.target)
+            if previousGuardTarget == state.target and previousGuardAt and now >= previousGuardAt then
+                -- Count only consecutive in-range guarding callbacks. A long
+                -- client interruption, Prayer or manual action does not spend a turn.
+                record.elapsed = record.elapsed + math.min(now - previousGuardAt, APPROACH_RETRY_MS)
+            end
+            state.guardActiveAt, state.guardActiveTarget = now, state.target
+        end
         if ready(now, state.attackAt, 250) then
             Attack(pet, state.target)
             state.attackAt, state.needBasic = now, nil
             if state.failedProbes then state.failedProbes[state.target] = nil end
             if state.focusAttempts then state.focusAttempts[state.target] = nil end
             local support = state.focusSupport
-            if support and support.id == state.target and (support.neutral or state.target == ownerTarget) then
+            if support and support.id == state.target and (support.neutral or state.target == focusTarget) then
                 -- A real in-range attack after reaching the target completes the one-walk encounter.
-                support.moveUsed, support.probeUsed = nil, nil
+                support.moveUsed, support.probeUsed, support.fairFrom = nil, nil, nil
                 support.failedWalk, support.recoveryUsed, support.recovering = nil, nil, nil
                 support.exactRecoveryUsed, support.exactRecoveryCancelled = nil, nil
             end
@@ -1292,11 +1465,13 @@ local function describeCombat(now)
         diagnosticValue(support.skillX), diagnosticValue(support.skillY),
         diagnosticValue(support.moveX), diagnosticValue(support.moveY)}, "/") or "-"
     if support and support.recoveryUsed then supportDetail = supportDetail .. "/follow" end
-    return string.format("hold=%d manual=%s target=%s focus=%s blocked=%s ret=%d exact=%d active=%d cmd=%s/%s route=%s recovery=%s probe=%s scan=%s reject=%s scan_age=%s support=%s",
+    local guardTurn = state.guardTarget and state.guardTurns and state.guardTurns[state.guardTarget]
+    return string.format("hold=%d manual=%s target=%s focus=%s blocked=%s ret=%d exact=%d active=%d cmd=%s/%s route=%s recovery=%s probe=%s scan=%s reject=%s scan_age=%s guard=%s guard_ms=%s support=%s",
         state.hold and 1 or 0, tostring(state.manual or "-"), tostring(state.target or "-"),
         tostring(focus or "-"), blockedRoute,
         state.returning and 1 or 0, state.wallReturn and 1 or 0, state.active and 1 or 0,
-        tostring(state.lastReceivedOrder or "-"), tostring(orderAge), route, recoveryDetail, probeDetail, scan, rejected, scanAge, supportDetail)
+        tostring(state.lastReceivedOrder or "-"), tostring(orderAge), route, recoveryDetail, probeDetail, scan, rejected, scanAge,
+        tostring(state.guardTarget or "-"), tostring(guardTurn and guardTurn.elapsed or "-"), supportDetail)
 end
 
 return {

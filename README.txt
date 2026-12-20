@@ -1,4 +1,4 @@
-Olympia 1.0.1 | RO 樂園果凍生命體 AI | 2026-12-20
+Olympia 1.0.2 | RO 樂園果凍生命體 AI 護衛版 | 2026-12-21
 
 完整繁體中文安裝、設定及問題回報：README.zh-TW.md
 Complete English installation, features and troubleshooting: README.en.md
@@ -20,5 +20,9 @@ Quick installation
 2. Merge the release ZIP's AI folder into your game installation. Place all three listed Lua files directly in AI\USER_AI.
 3. Use /hoai to select the game's user-customized AI, then log in again or resummon Vanilmirth to reload it.
 4. To roll back, toggle /hoai back to the official AI, or close the game and restore your backup.
+
+模式切換 / Mode switching
+預設護衛模式，Alt+T 一次跟隨，0.5 秒內兩次切換主動狩獵，再雙擊切回護衛。兩種模式共用技能冷卻。
+Bodyguard mode is the default. Use Alt+T once to follow, or twice in under 0.5 seconds to toggle active hunting and back. Both modes share skill cooldowns.
 
 LOG 預設關閉 / Diagnostic logs are disabled by default.
