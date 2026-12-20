@@ -2,7 +2,7 @@
 
 **[繁體中文使用說明](README.zh-TW.md) | [English user guide](README.en.md)**
 
-**[最新版下載 / Download the latest release](https://github.com/jigjvupl-noir/Olympia/releases/latest)**
+**[最新版下載 / Download the latest release](https://github.com/Olympia-ROZ/Olympia/releases/latest)**
 
 ## 安裝 / Installation
 
@@ -20,4 +20,5 @@ Olympia supports Vanilmirth and its evolved form in RO 樂園. It includes norma
 - **v1.0.0** — 原始正式發布版。Original public release, available for comparison and rollback.
 
 [更新紀錄 / Changelog](CHANGELOG.md)
+
 
