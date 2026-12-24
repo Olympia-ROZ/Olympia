@@ -1,5 +1,11 @@
 # Olympia — Changelog / 更新紀錄
 
+## v1.0.3 — 2026-12-24
+
+- 薩滿之花可見但沒有合格近戰站位時，果凍會有限度地接近或普攻。無進展時會恢復攻擊其他有效目標。選用 LOG 會記下用於判定的原始座標。
+- Vanilmirth makes a bounded native approach when a visible Shaman Flower has no accepted melee tile. If it stalls, combat resumes against other eligible targets. Optional diagnostics record the original coordinates returned by the client.
+- 離線薩滿之花情境 11/11，既有護衛、模式切換和技能回歸 86/86。實際副本驗證待確認。 Passed 11/11 focused flower checks and 86/86 existing mode, bodyguard and skill checks offline. In-game dungeon validation is pending.
+
 ## v1.0.2 — 2026-12-21
 
 ### 繁體中文

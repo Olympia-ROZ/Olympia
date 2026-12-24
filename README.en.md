@@ -1,11 +1,11 @@
-# Olympia 1.0.2 — Vanilmirth Homunculus AI for RO 樂園
+# Olympia 1.0.3 — Vanilmirth Homunculus AI for RO 樂園
 
 ## Installation and upgrades
 
 Olympia is a standalone custom AI for Vanilmirth and its evolved form in Ragnarok: Zero (Taiwan's RO 樂園). It runs through the game's built-in custom Homunculus AI interface.
 
-1. **[Download the v1.0.2 release ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.2/Olympia-1.0.2-ROZ-20261221.zip)**.
-   Earlier releases [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) and [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0) remain available for comparison and rollback.
+1. **[Download the v1.0.3 release ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.3/Olympia-1.0.3-ROZ-20261224.zip)**.
+   Earlier releases remain available for comparison and rollback. [v1.0.2](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.2) · [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) · [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0)
 2. Close the game and any other clients using the same installation directory. Back up the entire `AI\USER_AI` folder in your game installation.
 3. Extract the release ZIP into the game installation, merging its `AI` folder and replacing the three included Lua files. Create the `USER_AI` folder if it does not already exist.
 
@@ -84,6 +84,10 @@ Actual skill execution depends on the game. The 200 SP setting is the threshold 
 - Dedicated target priorities cover Poring Village, Orc Hero and Ancient Golden Bug. The Orc Hero's summoned flower and the Ancient Golden Bug's designated dangerous egg are prioritized for normal attacks before returning to their boss. Configured dungeon mobs receive normal attacks; eligible bosses can still receive Caprice.
 - A dungeon boss outside melee range needs a valid normal melee landing before automatic pursuit. If the boss is temporarily unreachable, Olympia can defend against reachable nearby monsters and resume the boss when its position becomes usable. The alternative field-only routes and native probes do not extend to dungeon targets.
 - Automatic targeting restricts attacks to valid objects that the game identifies as monsters. That filter applies to field targeting and alternative pursuit, reducing the risk of unintended proactive attacks on other players in Hidden World maps. Test the actual map mechanics as needed.
+
+## What's new in v1.0.3
+
+Fixes Vanilmirth skipping the Orc Hero's Shaman Flower when the client supplies no valid adjacent tile. Vanilmirth prioritizes reachable flowers and uses normal attacks. When no valid tile is available, it makes one native movement or attack attempt, then resumes combat if the approach stalls. The fix applies in bodyguard and active hunting modes. All 11 focused offline checks passed. In-game dungeon validation is pending. [v1.0.3 release notes](RELEASE-v1.0.3.md)
 
 ## What's new in v1.0.2
 

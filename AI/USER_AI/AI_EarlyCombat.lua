@@ -1,8 +1,9 @@
 -- Vanilmirth field and dungeon policy. All distances are in map cells.
+local ORC_FLOWER = 3903
 local dungeon = {
     [3810] = 40, [3811] = 40, [3812] = 40, -- Poring Village
     [3813] = 30, [3814] = 30, [3815] = 30, [3816] = 30,
-    [3903] = 10, [3901] = 15, -- Orc flower, then hero
+    [ORC_FLOWER] = 10, [3901] = 15, -- Orc flower, then hero
     [3897] = 30, [3898] = 30, [3899] = 30, [3900] = 30,
     [3974] = 10, [3975] = 15, [3973] = 25, [3972] = 30, -- dangerous egg, then boss
 }
@@ -431,6 +432,8 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                 local eligible = priority and (not state.returning or range <= melee)
                 if diag and eligible then diag.eligible = diag.eligible + 1 end
                 local preferred = not best
+                local winsTie = best and (id == state.target or (best ~= state.target
+                    and (range < nearest or (range == nearest and id < best))))
                 if best and priority then
                     if guarding and bestGuard then
                         preferred = guardBetter(id, range, best, nearest)
@@ -439,13 +442,11 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                     elseif bestGuard then
                         preferred = protected or (rank == 48 and range <= melee and victim == pet)
                     else
-                        preferred = priority < rank or (priority == rank and
-                            (id == state.target or (best ~= state.target and
-                            (range < nearest or (range == nearest and id < best)))))
+                        preferred = priority < rank or (priority == rank and winsTie)
                     end
                 end
                 if (not blocked or needsLanding) and eligible and preferred then
-                    local a, b, moving, sameRecovery
+                    local a, b, moving, sameRecovery, flowerFallback
                     if needsLanding then
                         local rawX, rawY
                         a, b, rawX, rawY = meleeLanding(frame, id, x, y, melee, limit)
@@ -469,11 +470,19 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                             diag.checked = diag.checked + 1
                             if not a then
                                 diag.invalid = diag.invalid + 1
-                                rememberSelection(diag, "path", "landing", id, class, x, y)
+                                rememberSelection(diag, "path", "landing", id, class, x, y, rawX, rawY)
                             end
                         end
                         local route = id == state.target and state.approach
                         moving = route and route.x and frame.motion == MOTION_MOVE
+                        flowerFallback = class == ORC_FLOWER and not a
+                            and ((route and route.flowerFallback) or (not retry and not (route and route.x)))
+                        if flowerFallback then
+                            -- Known reachable flowers still go first. The unconfirmed
+                            -- approach remains ahead of the hero and ordinary threats.
+                            priority = dungeonPriority + 1
+                            flowerFallback = not best or priority < rank or (priority == rank and winsTie)
+                        end
                         if not a and not moving and not blocked and route and route.x then
                             blocked = blockedApproach(frame, class, x, y, route)
                             blocked.confirmLanding = true
@@ -512,12 +521,12 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
                             end
                         end
                     end
-                    if not blocked and (not needsLanding or a or moving) then
+                    if not blocked and (not needsLanding or a or moving or flowerFallback) then
                         best, rank, nearest = id, priority, range
                         bestGuard, bestProtected = guarding, protected
                         bestLocal = range <= melee and (victim == frame.owner or victim == pet)
                         bestLandingX, bestLandingY, bestLimit, bestSameRecovery = a, b, limit, sameRecovery
-                        if needsLanding and not a then bestLandingX = false end
+                        if needsLanding and not a and not flowerFallback then bestLandingX = false end
                     end
                 elseif diag and not eligible then
                     rememberSelection(diag, "other", "priority", id, class, x, y)
@@ -1227,7 +1236,14 @@ local function run(pet, frame, actors)
         local stallTimeout = (ownerFocus or state.proactive) and FOCUS_STALL_MS or NO_MOVEMENT_MS
         if passiveField then stallTimeout = WALL_RETURN_TIMEOUT_MS end
         local madeProgress = moved
-        if ownerFocus then
+        if approach.flowerFallback then
+            madeProgress = distance(frame.petX, frame.petY, x, y)
+                < distance(approach.closestX, approach.closestY, x, y)
+            if madeProgress or (frame.motion == MOTION_MOVE and not approach.flowerStarted) then
+                approach.flowerStarted, approach.progressAt = true, now
+            end
+            stallTimeout = approach.flowerStarted and FOCUS_STALL_MS or APPROACH_RETRY_MS
+        elseif ownerFocus then
             -- Compare both positions against the current target, even if it moved.
             madeProgress = distance(frame.petX, frame.petY, x, y)
                 < distance(approach.closestX, approach.closestY, x, y)
@@ -1265,7 +1281,7 @@ local function run(pet, frame, actors)
             if retained then
                 state.manualSkill, state.manual = retained, retained.target
             else
-                state.returning = ownerDistance > 1 and not currentNearFocus
+                state.returning = not approach.flowerFallback and ownerDistance > 1 and not currentNearFocus
                 if recoverToOwner and not currentNearFocus then
                     startWallReturn(ownerDistance)
                     if state.wallReturn then canRoam = false end
@@ -1419,14 +1435,34 @@ local function run(pet, frame, actors)
     else
         pauseFocusAttempt()
     end
-    local a, b
+    if route.flowerFallback and frame.motion == MOTION_MOVE then return end
+    local a, b, rawX, rawY
     if manualTarget then a, b = manual.landingX, manual.landingY end
     if not a then
         a, b = landingX, landingY
         if a == nil then
-            a, b = meleeLanding(frame, state.target, x, y, melee, leash)
+            a, b, rawX, rawY = meleeLanding(frame, state.target, x, y, melee, leash)
         end
-        if not a then return end
+        if not a then
+            if class == ORC_FLOWER and not route.flowerFallback and not route.x
+                and not state.sameLandingRetries[state.target] then
+                -- One native request per unchanged encounter. A raw flower tile
+                -- is a client-provided goal; otherwise let native Attack try.
+                state.sameLandingRetries[state.target] = blockedApproach(frame, class, x, y, route)
+                route.progressAt = now
+                if rawX == x and rawY == y then
+                    route.flowerFallback = "flower_move"
+                    Move(pet, x, y)
+                else
+                    route.flowerFallback = "flower_attack"
+                    pcall(Attack, pet, state.target)
+                end
+            end
+            return
+        end
+    end
+    if route.flowerFallback then
+        route.flowerFallback, route.flowerStarted, route.progressAt = nil, nil, now
     end
     -- A monster can hold still while the client finds a different landing.
     if route.x ~= a or route.y ~= b then
@@ -1445,7 +1481,7 @@ local function describeCombat(now)
     local route = state.groundMove and "ground"
         or (state.focusSupport and state.focusSupport.probing and "probe")
         or (state.focusSupport and state.focusSupport.moving and "support")
-        or (approach and (approach.x and "sent" or "waiting") or "-")
+        or (approach and (approach.flowerFallback or (approach.x and "sent" or "waiting")) or "-")
     local orderAge = state.lastReceivedAt and now - state.lastReceivedAt or "-"
     local focus = state.ownerTarget
     local focusBlock = focus and state.blocked[focus]

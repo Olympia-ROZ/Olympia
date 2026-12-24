@@ -1,11 +1,11 @@
-# Olympia 1.0.2 護衛版 — RO 樂園果凍生命體 AI
+# Olympia 1.0.3 — RO 樂園果凍生命體 AI
 
 ## 安裝與更新
 
 適用《RO 仙境傳說 Online：樂園》的巴尼米樂斯（果凍）及其進化型態。Olympia 使用遊戲內建的自訂生命體 AI 介面。
 
-1. **[下載 v1.0.2 發布 ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.2/Olympia-1.0.2-ROZ-20261221.zip)**。
-   [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) 與 [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0) 仍保留在 Releases，可供比較或還原。
+1. **[下載 v1.0.3 發布 ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.3/Olympia-1.0.3-ROZ-20261224.zip)**。
+   舊版可供比較或還原。[v1.0.2](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.2) · [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) · [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0)
 2. 關閉遊戲及所有正在使用該遊戲目錄的遊戲視窗，完整備份遊戲根目錄下的 `AI\USER_AI` 資料夾。
 3. 解壓縮發布 ZIP，將其中的 `AI` 資料夾放入遊戲根目錄，覆蓋三個同名檔案。如原本尚未建立 `USER_AI`，可由解壓縮建立。
 
@@ -84,6 +84,10 @@
 - 波利村、獸人英雄及古代黃金蟲已有專屬目標優先級。獸人英雄召喚花、古代黃金蟲的指定危險蛋會優先普攻，之後回頭打王。已納入清單的小怪只普攻，王仍依一般條件使用善變。
 - 副本王超出普通攻擊距離時，需有有效正常近戰站位才開始自動接近。王暫時不可達時，可先攻擊可達的鄰近魔物，取得有效站位後再回到王。野外的額外替代走位與原生探測不套用到副本。
 - 自動選敵限定遊戲辨識為魔物的有效對象。這項篩選適用野外與替代追擊，降低隱世主動誤打其他玩家的風險。請依地圖實際機制測試。
+
+## 1.0.3 更新摘要
+
+修正獸人英雄副本的薩滿之花因近戰站位判定被略過。果凍會優先普攻可接近的花。若取不到合格站位，會嘗試一次遊戲原生的移動或普攻。無進展時接回原本的戰鬥，花清掉後回頭打王。這項修正在護衛及主動狩獵模式都適用。11 項薩滿之花離線測試全數通過，副本內仍待實測。[1.0.3 發布說明](RELEASE-v1.0.3.md)
 
 ## 1.0.2 更新摘要
 

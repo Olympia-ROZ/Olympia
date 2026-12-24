@@ -1,4 +1,7 @@
-Olympia 1.0.2 | RO 樂園果凍生命體 AI 護衛版 | 2026-12-21
+Olympia 1.0.3 | RO 樂園果凍生命體 AI | 2026-12-24
+
+修正獸人副本的薩滿之花因近戰站位判定被略過。花仍以普攻處理。
+Fixes Vanilmirth skipping the Orc Hero's Shaman Flower. It uses normal attacks on flowers.
 
 完整繁體中文安裝、設定及問題回報：README.zh-TW.md
 Complete English installation, features and troubleshooting: README.en.md
