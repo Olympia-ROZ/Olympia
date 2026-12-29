@@ -1,4 +1,5 @@
 -- Run from the repository root with: lua tests/orc_flower.lua
+local newEnvironment = dofile("tests/test_environment.lua")
 local function scenarios()
     -- Motor commands are outputs. Client motion and V_TARGET are independent inputs:
     -- submitting Attack must not make the stub claim that the pet swung or moved.
@@ -172,12 +173,16 @@ local function scenarios()
     return tests
 end
 
+local function isolatedScenarios()
+    return setfenv(scenarios, newEnvironment())()
+end
+
 local names = {}
-for name in pairs(scenarios()) do names[#names + 1] = name end
+for name in pairs(isolatedScenarios()) do names[#names + 1] = name end
 table.sort(names)
 local failures = 0
 for _, name in ipairs(names) do
-    local ok, reason = pcall(scenarios()[name])
+    local ok, reason = pcall(isolatedScenarios()[name])
     if ok then
         print("PASS " .. name)
     else

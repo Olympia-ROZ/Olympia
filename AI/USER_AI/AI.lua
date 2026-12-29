@@ -16,9 +16,11 @@ PetResummonLog = nil
 if diagnostics then diagnostics.mark("load_ready", "mode=early_combat") end
 
 local ACTOR_REFRESH_MS, FOLLOW_DISTANCE, FOLLOW_RETRY_MS = 334, 2, 500
+local RELOCATION_DISTANCE = 12
 local supported = {[4]=true, [8]=true, [12]=true, [16]=true}
 local frame = {}
 local activePet, activeOwner, lastTick, lastPet, lastScan, actors
+local actorsUsable
 local followX, followY, followAt
 local seenCallback, seenReady, seenScan, seenScanResult, seenRoute
 local lastHeartbeat, combatCompletedAt
@@ -28,6 +30,57 @@ local startupMove = diagnostics and diagnostics.wrapAction("Move", Move) or Move
 local function validCell(x, y)
     return type(x)=="number" and type(y)=="number" and x>=0 and y>=0
 end
+
+local function actorId(id)
+    return type(id) == "number" and id > 0 and id <= 4294967295 and id % 1 == 0
+end
+
+local function modePath(owner)
+    if actorId(owner) then
+        return "./AI/USER_AI/Olympia_Mode_" .. string.format("%.0f", owner) .. ".txt"
+    end
+end
+
+-- Save only a completed mode selection. The preference belongs to the owner;
+-- the pet actor ID is recorded for validation and may change at a map portal.
+-- Loading the preference never restores an old target or movement command.
+local function saveMode(owner, pet, now, active)
+    local path = modePath(owner)
+    if not path or not actorId(pet) then return end
+    local file
+    local ok, written = pcall(function()
+        file = io.open(path, "wb")
+        if file then return file:write(string.format("%.0f %.0f %d\n", pet, now, active and 1 or 0)) end
+    end)
+    local closed, result
+    if file then closed, result = pcall(file.close, file) end
+    if not (ok and written and closed and result) and diagnostics then
+        diagnostics.mark("mode_save_failed", "mode=" .. (active and "active" or "bodyguard"))
+    end
+end
+
+local function loadMode(owner, pet, now)
+    local path = modePath(owner)
+    if not path or not actorId(pet) then return false end
+    local file
+    local ok, record = pcall(function()
+        file = io.open(path, "rb")
+        if file then return file:read(80) end
+    end)
+    if file then pcall(file.close, file) end
+    if not ok or type(record) ~= "string" then return false end
+    local savedPet, savedTick, active = record:match("^(%d+) (%d+) ([01])\n$")
+    if active ~= "1" then return false end
+    if actorId(tonumber(savedPet)) and tonumber(savedTick) <= now then
+        if diagnostics then diagnostics.mark("mode_restore", "mode=active") end
+        return true
+    end
+    -- Invalid data or an earlier clock cannot restore an old active preference.
+    saveMode(owner, pet, now, false)
+    return false
+end
+
+frame.modeChanged = saveMode
 
 -- Before GetActors returns its first usable snapshot, keep the pet two cells
 -- from the owner, limiting resends of an unchanged destination to 500 ms.
@@ -45,11 +98,12 @@ local function boundedFollow(pet, now, ownerX, ownerY, petX, petY)
     end
 end
 
-local function reset()
+local function reset(active, preserveCooldowns)
     activePet, activeOwner, lastScan, actors = nil, nil, nil, nil
+    actorsUsable = false
     followX, followY, followAt = nil, nil, nil
     combatCompletedAt = nil
-    combat.reset()
+    combat.reset(active, preserveCooldowns)
 end
 
 local function recordActivity(now, mode, owner, pet, motion)
@@ -82,7 +136,10 @@ function AI(pet)
     local ownerMotion
     if motion~=MOTION_DEAD and hasOwner then ownerMotion = GetV(V_MOTION, owner) end
     if motion==MOTION_DEAD or ownerMotion==MOTION_DEAD then
-        if activePet then reset() end
+        if activePet then
+            if combat.isActive() then saveMode(activeOwner, activePet, now, false) end
+            reset()
+        end
         if diagnostics then diagnostics.mark("wait_dead", "pet_or_owner") end
         recordActivity(now, "wait_dead", owner, pet, motion)
         return
@@ -106,7 +163,12 @@ function AI(pet)
             tostring(now), tostring(owner), tostring(pet), tostring(petType), tostring(motion)))
     end
     if activePet ~= pet or activeOwner ~= owner then
-        reset()
+        reset(supported[petType] and loadMode(owner, pet, now), activeOwner == owner)
+        activePet, activeOwner = pet, owner
+    elseif frame.ownerX and math.max(math.abs(ownerX-frame.ownerX), math.abs(ownerY-frame.ownerY)) > RELOCATION_DISTANCE then
+        -- A relocation can invalidate every cached actor, even if the pet ID
+        -- and old target handle still look valid to the client.
+        reset(combat.isActive(), true)
         activePet, activeOwner = pet, owner
     end
     if not supported[petType] then
@@ -127,6 +189,7 @@ function AI(pet)
         lastScan = now
         if type(visible) ~= "table" then
             if diagnostics then diagnostics.mark("first_scan_unavailable", "return_type="..type(visible)) end
+            actorsUsable = false
             refreshed = false
         else
             if diagnostics and not seenScanResult then
@@ -134,6 +197,7 @@ function AI(pet)
                 diagnostics.mark("first_scan_ready", "tick="..tostring(now).." actors="..#visible)
             end
             actors = visible
+            actorsUsable = true
         end
     end
     if not actors then
@@ -143,6 +207,7 @@ function AI(pet)
         return
     end
     frame.refreshed = refreshed
+    frame.actorSnapshotUsable = actorsUsable
     if diagnostics and not seenRoute then
         seenRoute = true
         diagnostics.mark("first_route", "mode=early_combat")

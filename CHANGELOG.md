@@ -1,5 +1,14 @@
 # Olympia — Changelog / 更新紀錄
 
+## v1.0.4 — 2026-12-29
+
+- 主動狩獵模式保留護衛與輪候。Owner protection and guard rotation remain active in hunting mode.
+- 按主人保存有效戰鬥模式，瞬移、換圖及重載後恢復。Save mode per owner across teleportation, map changes and AI reloads.
+- 善變 2.85 秒及祈福 3 秒獨立冷卻，祈福優先但冷卻期間仍可善變。Independent Caprice and healing cooldowns; due healing has priority without blocking Caprice throughout low HP.
+- 瞬移後清舊目標、重掃索敵資料，失敗時暫停自動善變。Clear stale targeting after relocation, refresh the actor list and pause automatic Caprice on a failed refresh.
+- 新 Lua VM 首個有效戰鬥回合起保護自動善變 2.85 秒，普攻、跟隨、手動善變及急救維持。New Lua VM waits one 2.85-second interval before automatic Caprice, while basic combat, manual Caprice and emergency healing remain available.
+- 171/171 項離線測試通過，實際瞬移表情與仇恨轉移仍待驗證。All 171 offline checks passed; in-game emoticons and actual aggro transfer remain to be verified. [完整發布說明 / Full release notes](RELEASE-v1.0.4.md)
+
 ## v1.0.3 — 2026-12-24
 
 - 薩滿之花可見但沒有合格近戰站位時，果凍會有限度地接近或普攻。無進展時會恢復攻擊其他有效目標。選用 LOG 會記下用於判定的原始座標。

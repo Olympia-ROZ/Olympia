@@ -27,8 +27,8 @@ local MANUAL_ECHO_MS = 500
 local WALL_RETURN_TIMEOUT_MS = 1000
 local GROUND_MOVE_STALL_MS = 1000
 local ACTIVE_BY_DEFAULT, ACTIVE_FIELD_PRIORITY = false, 70
--- Follow twice switches between owner protection and active hunting.
--- Both modes share movement, ordinary attacks and skill scheduling.
+-- Follow twice toggles neutral hunting. Owner protection remains active
+-- in both modes with shared movement, attacks and skill scheduling.
 local BODYGUARD_TURN_MS = 3000
 local state = {blocked = {}, active = ACTIVE_BY_DEFAULT}
 local Move, MoveToOwner, Attack, SkillObject = Move, MoveToOwner, Attack, SkillObject
@@ -302,8 +302,7 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
     local bestGuard, bestProtected, bestLocal
     local supportFocus, supportRange, neutralContext, supportVisible
     local guardSupport, guardSupportRange
-    local bodyguard = not state.active
-    local guardVisible = bodyguard and state.guardTurns and {}
+    local guardVisible = state.guardTurns and {}
     local priorNeutral = state.focusSupport and state.focusSupport.neutral
         and (state.focusSupport.moveUsed or state.focusSupport.probeUsed)
         and state.focusSupport or nil
@@ -352,15 +351,13 @@ local function selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, own
             local protected = id == state.manual or (state.manualSkill and id == state.manualSkill.target)
                 or dungeonPriority == 10
             local guarding
-            if bodyguard then
-                if guardVisible then guardVisible[id] = true end
-                if not protected and not state.manual and not state.manualSkill
-                    and ownerDistance <= ENGAGEMENT_LEASH and cell(x, y)
-                    and distance(frame.ownerX, frame.ownerY, x, y) <= ENGAGEMENT_LEASH then
-                    victim, victimRead = GetV(5, id), true
-                    guarding = victim == frame.owner
-                    if guarding and not dungeonPriority then limit = ENGAGEMENT_LEASH end
-                end
+            if guardVisible then guardVisible[id] = true end
+            if not protected and not state.manual and not state.manualSkill
+                and ownerDistance <= ENGAGEMENT_LEASH and cell(x, y)
+                and distance(frame.ownerX, frame.ownerY, x, y) <= ENGAGEMENT_LEASH then
+                victim, victimRead = GetV(5, id), true
+                guarding = victim == frame.owner
+                if guarding and not dungeonPriority then limit = ENGAGEMENT_LEASH end
             end
             local blocked = state.blocked[id]
             local retry = sameRetries[id]
@@ -922,6 +919,9 @@ end
 
 local function run(pet, frame, actors)
     local now, owner = frame.now, frame.owner
+    -- A fresh Lua VM cannot know the final pre-teleport Caprice timestamp.
+    -- Let ordinary combat begin immediately while one possible cooldown expires.
+    state.autoCapriceStartedAt = state.autoCapriceStartedAt or now
     local previousGuardAt, previousGuardTarget = state.guardActiveAt, state.guardActiveTarget
     state.guardActiveAt, state.guardActiveTarget = nil, nil
     local ownerStopped = state.ownerMotion == MOTION_MOVE and type(frame.ownerMotion) == "number"
@@ -1035,14 +1035,14 @@ local function run(pet, frame, actors)
         if toggled then
             state.active = not state.active
             state.followAt = nil
+            if frame.modeChanged then frame.modeChanged(owner, pet, now, state.active) end
         else
             state.followAt = now
         end
         clearCombat()
         if toggled then
-            -- Discard the old mode's current target/turn, while retaining the
-            -- shared cooldowns and already consumed path failure budgets.
-            state.guardTarget, state.guardTurns = nil, nil
+            -- Both modes protect the owner. Keep completed guard turns and
+            -- shared cooldowns while clearing the current pursuit.
             state.guardActiveAt, state.guardActiveTarget = nil, nil
             state.focusSupport = nil
             state.returning = distance(frame.petX, frame.petY, frame.ownerX, frame.ownerY) > 2 or nil
@@ -1320,14 +1320,12 @@ local function run(pet, frame, actors)
         local lostRoam = canRoam and state.proactive and state.approach
         target, landingX, landingY, proactive, leash, focusCandidate, chosenGuard =
             selectTarget(pet, frame, actors, ownerTarget, melee, canRoam, ownerDistance)
-        if not state.active then
-            chooseGuard(chosenGuard, now)
-            focusTarget = state.guardTarget or ownerTarget
-            if supportRoute and not supportRoute.neutral and supportRoute.id ~= focusTarget then
-                if supportRoute.recoveryUsed then supportRoute.exactRecoveryCancelled = true end
-                stopFocusSupport()
-                state.focusSupport, supportRoute = nil, nil
-            end
+        chooseGuard(chosenGuard, now)
+        focusTarget = state.guardTarget or ownerTarget
+        if supportRoute and not supportRoute.neutral and supportRoute.id ~= focusTarget then
+            if supportRoute.recoveryUsed then supportRoute.exactRecoveryCancelled = true end
+            stopFocusSupport()
+            state.focusSupport, supportRoute = nil, nil
         end
         selectedNow = true
         local previousClass = class
@@ -1353,7 +1351,7 @@ local function run(pet, frame, actors)
         end
         state.proactive, state.focusCandidate = proactive, focusCandidate
         state.extendedTarget = leash == ENGAGEMENT_LEASH and target or nil
-        if not target and lostRoam and previousClass then startWallReturn(ownerDistance) end
+        if not target and lostRoam and previousClass and not chosenGuard then startWallReturn(ownerDistance) end
         if state.target ~= target then
             pauseFocusAttempt()
             state.target, state.attackAt = target, nil
@@ -1389,10 +1387,13 @@ local function run(pet, frame, actors)
     local ownerFocus = isOwnerFocus(state.target, class, focusTarget)
     manual = state.manualSkill
     local manualTarget = manual and manual.target == state.target
-    local guarding = not state.active and state.target == state.guardTarget and not state.manual and not manual
-    if range <= melee and lowPet == false and lowOwner == false and not state.needBasic and not manual
+    local guarding = state.target == state.guardTarget and not state.manual and not manual
+    -- Recovery runs first whenever Prayer is due. Its cooldown must not
+    -- suppress Caprice while health is still below the recovery threshold.
+    if range <= melee and frame.actorSnapshotUsable and lowPet ~= nil and lowOwner ~= nil and not state.needBasic and not manual
         and not skipAutoCaprice[class] and (not dungeon[class] or boss[class])
-        and type(sp) == "number" and sp >= 200 and ready(now, state.capriceAt, CAPRICE_INTERVAL_MS) then
+        and type(sp) == "number" and sp >= 200 and ready(now, state.capriceAt, CAPRICE_INTERVAL_MS)
+        and ready(now, state.autoCapriceStartedAt, CAPRICE_INTERVAL_MS) then
         state.capriceAt, state.needBasic, state.attackAt = now, true, nil
         if cast(pet, 5, CAPRICE, state.target, frame, nil, sp, lowPet, lowOwner) then return end
     end
@@ -1512,6 +1513,13 @@ end
 
 return {
     run = run,
-    reset = function() state = {blocked = {}, active = ACTIVE_BY_DEFAULT} end,
+    reset = function(active, preserveCooldowns)
+        local capriceAt = preserveCooldowns and state.capriceAt or nil
+        local blessingAt = preserveCooldowns and state.blessingAt or nil
+        local autoCapriceStartedAt = preserveCooldowns and state.autoCapriceStartedAt or nil
+        state = {blocked = {}, active = active == nil and ACTIVE_BY_DEFAULT or active == true}
+        state.capriceAt, state.blessingAt, state.autoCapriceStartedAt = capriceAt, blessingAt, autoCapriceStartedAt
+    end,
+    isActive = function() return state.active end,
     describe = describeCombat,
 }

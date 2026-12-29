@@ -1,11 +1,11 @@
-# Olympia 1.0.3 — Vanilmirth Homunculus AI for RO 樂園
+# Olympia 1.0.4 — Vanilmirth Homunculus AI for RO 樂園
 
 ## Installation and upgrades
 
 Olympia is a standalone custom AI for Vanilmirth and its evolved form in Ragnarok: Zero (Taiwan's RO 樂園). It runs through the game's built-in custom Homunculus AI interface.
 
-1. **[Download the v1.0.3 release ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.3/Olympia-1.0.3-ROZ-20261224.zip)**.
-   Earlier releases remain available for comparison and rollback. [v1.0.2](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.2) · [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) · [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0)
+1. **[Download the v1.0.4 release ZIP](https://github.com/Olympia-ROZ/Olympia/releases/download/v1.0.4/Olympia-1.0.4-ROZ-20261229.zip)**.
+   Earlier releases remain available for comparison and rollback. [v1.0.3](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.3) · [v1.0.2 source](https://github.com/Olympia-ROZ/Olympia/tree/v1.0.2) · [v1.0.1](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.1) · [v1.0.0](https://github.com/Olympia-ROZ/Olympia/releases/tag/v1.0.0)
 2. Close the game and any other clients using the same installation directory. Back up the entire `AI\USER_AI` folder in your game installation.
 3. Extract the release ZIP into the game installation, merging its `AI` folder and replacing the three included Lua files. Create the `USER_AI` folder if it does not already exist.
 
@@ -26,7 +26,7 @@ Olympia is a standalone custom AI for Vanilmirth and its evolved form in Ragnaro
 ### Rollback
 
 - To return temporarily to the official AI, use `/hoai` to toggle back and log in again.
-- To restore your previous custom AI, close all game clients and restore your original `USER_AI` backup. You can also replace the three Olympia Lua files with the v1.0.1 or v1.0.0 release files and reload the custom AI.
+- To restore your previous custom AI, close all game clients and restore your original `USER_AI` backup. You can also replace the three Olympia Lua files with the v1.0.3, v1.0.1 or v1.0.0 release files and reload the custom AI.
 
 ## Default settings
 
@@ -36,7 +36,7 @@ Olympia is a standalone custom AI for Vanilmirth and its evolved form in Ragnaro
 | Bodyguard targets | Visible eligible monsters whose current attack or skill target is the owner, with no numeric target cap |
 | Bodyguard rotation | After about 3 seconds of cumulative ordinary melee engagement without target transfer, rotate if another eligible target is available |
 | Automatic Caprice | Lv.5, shared cooldown of at least 2.85 seconds between manual and automatic attempts |
-| Automatic Caprice SP | SP ≥ 200, with both HP conditions normal |
+| Automatic Caprice SP | SP ≥ 200, valid HP data and its own cooldown ready; due Chaotic Blessings has priority |
 | Emergency healing for owner | HP < 80%, Chaotic Blessings Lv.3 |
 | Emergency healing for Vanilmirth | HP < 25%, Chaotic Blessings Lv.4 takes priority |
 | Chaotic Blessings SP and interval | SP ≥ 40, shared 3-second automatic attempt interval for both levels |
@@ -51,7 +51,7 @@ Actual skill execution depends on the game. The 200 SP setting is the threshold 
 
 ### Normal attacks, Caprice and Chaotic Blessings
 
-- Normal combat starts by approaching melee range and submitting a normal attack. Automatic Caprice Lv.5 is considered after a normal attack has been submitted to that target, subject to the SP, HP and cooldown settings. Normal combat resumes after skill attempts and continues when SP is low or a skill fails.
+- Normal combat starts by approaching melee range and submitting a normal attack. Automatic Caprice Lv.5 is considered after a normal attack on that target, subject to SP, usable targeting data and its own cooldown. Due Chaotic Blessings has priority; Caprice can continue during its cooldown. Normal attacks resume after skill attempts and continue when SP is low or a skill fails. After a new Lua VM starts, automatic Caprice waits 2.85 seconds from its first usable combat callback. Manual Caprice, emergency healing, targeting and normal attacks remain available.
 - A manual Caprice order reserves the next available skill opportunity at the player's requested level. While waiting, automatic Caprice is suspended and movement, normal attacks and emergency healing can continue. The automatic 200 SP threshold does not apply to manual Caprice. An explicit API rejection allows at most one retry, with at least 2.85 seconds between attempts. A `nil` Caprice API result is treated as a submitted command.
 - A freshly clicked manual target receives a short grace period until the next usable visibility update. It must subsequently remain a visible, living monster within the permitted range. If melee positioning is unavailable while the requested skill remains usable, the AI preserves the manual Caprice request and responds to reachable nearby threats. Other valid manual commands can supersede the request. An Attack click on the same target may be treated as part of its reserved skill command, leaving the pending Caprice intact.
 - Automatic Caprice skips red, blue, green, yellow, white and shining plants (1078–1083), black and red mushrooms (1084, 1085), Pupa, Peco Peco Egg, Thief Bug Egg and Ant Egg (1008, 1047, 1048, 1097). These targets can still be selected, approached and attacked normally. Manual Caprice remains available.
@@ -59,11 +59,11 @@ Actual skill execution depends on the game. The 200 SP setting is the threshold 
 
 ### Bodyguard, active and manual control
 
-- **The default is owner bodyguard mode.** Send two Follow commands using the game's shortcut (normally `Alt+T`), with less than 500 ms between the commands, to switch to active mode. Send another pair to return to bodyguard. A single Follow command still performs normal following, and each pair toggles once. Reloading Olympia restores bodyguard as the default.
+- **The default is owner bodyguard mode.** Send two Follow commands using the game's shortcut (normally `Alt+T`), less than 500 ms apart, to toggle active hunting. A single Follow command still performs normal following. The completed preference is saved per owner in `Olympia_Mode_<ownerID>.txt` and can be restored on teleportation, map changes or AI reloads. The record includes numeric character identifiers; keep it private. To reset to bodyguard, toggle back or close the game and delete your own mode record.
 - Bodyguard prioritizes visible monsters whose reported attack or skill target is the owner. Vanilmirth approaches and attacks the selected monster. An observed change of the monster's target to Vanilmirth confirms target transfer. A change to another actor or to no current target also allows a switch to the next monster targeting the owner. If the monster subsequently targets the owner again, it becomes eligible again. The AI reads the current target ID from the client. The interface provides no numerical aggro table or forced-transfer command. Hit outcomes and actual target transfer are controlled by the game.
 - There is no numeric cap on bodyguard candidates. Eligible, reachable monsters are prioritized. If a monster still targets the owner after around 3 seconds of cumulative ordinary melee engagement, another eligible monster can take a turn, with unserved and least recently served targets receiving priority. If there is only one eligible threat, Vanilmirth can continue fighting it. Caprice, healing, manual orders and other interruptions pause the ordinary melee rotation time. Existing range limits apply, including 12 cells from the owner for field bodyguard and 8 cells in dungeons.
-- Bodyguard and active mode are mutually exclusive. Active mode follows the v1.0.1 field-targeting policy: it prioritizes the owner's eligible selected monster and may independently choose visible monsters when the owner has no valid target and roaming is permitted. Bodyguard mode returns to normal following, assisting the owner's selected monster and responding to threats when no bodyguard target is eligible. Manual controls, emergency healing and configured dungeon priorities, including the flower and dangerous egg, retain priority.
-- Both modes share normal-attack-first combat, the same Caprice and Chaotic Blessings rules, the 2.85-second Caprice interval and the 3-second Chaotic Blessings interval. Switching modes clears the old bodyguard target and rotation state, preserves shared skill cooldowns and already consumed failed-route attempts, and uses standard return behavior when Vanilmirth is farther away from the owner.
+- Both modes prioritize eligible monsters targeting the owner. Active mode additionally seeks neutral monsters when no eligible bodyguard target is available. Bodyguard mode otherwise follows the owner, assists their target and responds to threats. Manual controls, emergency healing and dungeon priorities, including the flower and dangerous egg, retain priority.
+- Both modes share normal-attack-first combat. Caprice and Chaotic Blessings use separate 2.85-second and 3-second cooldowns. Switching modes clears current pursuit state while retaining guard rotation progress and known skill cooldowns. When the owner's position jumps more than 12 cells between callbacks, Olympia clears the old target and cached actor list and refreshes targeting. A failed refresh temporarily suppresses automatic Caprice.
 - A ground-move command walks toward the selected position. Reaching it or making no progress for 1 second resumes normal behavior. Explicit Stop/Hold remains in effect. Follow, a valid manual attack or a valid manual skill can supersede a ground-move command.
 - When the owner stops moving away, Olympia can reuse its current visible-monster list immediately. If the owner moves away, a target disappears or the target exceeds the permitted range, the AI can abandon the pursuit and return to the owner or defend against nearby monsters.
 
@@ -85,6 +85,15 @@ Actual skill execution depends on the game. The 200 SP setting is the threshold 
 - A dungeon boss outside melee range needs a valid normal melee landing before automatic pursuit. If the boss is temporarily unreachable, Olympia can defend against reachable nearby monsters and resume the boss when its position becomes usable. The alternative field-only routes and native probes do not extend to dungeon targets.
 - Automatic targeting restricts attacks to valid objects that the game identifies as monsters. That filter applies to field targeting and alternative pursuit, reducing the risk of unintended proactive attacks on other players in Hidden World maps. Test the actual map mechanics as needed.
 
+## What's new in v1.0.4
+
+- Owner protection and guard rotation remain enabled in active hunting.
+- Valid mode preferences persist across map changes, teleportation and AI reloads.
+- Caprice and Chaotic Blessings use independent cooldowns; Caprice and normal attacks continue during the healing interval.
+- Fresh targeting after teleportation and a 2.85-second automatic Caprice warm-up in a new Lua VM reduce premature skill attempts.
+
+[Full v1.0.4 release notes](RELEASE-v1.0.4.md)
+
 ## What's new in v1.0.3
 
 Fixes Vanilmirth skipping the Orc Hero's Shaman Flower when the client supplies no valid adjacent tile. Vanilmirth prioritizes reachable flowers and uses normal attacks. When no valid tile is available, it makes one native movement or attack attempt, then resumes combat if the approach stalls. The fix applies in bodyguard and active hunting modes. All 11 focused offline checks passed. In-game dungeon validation is pending. [v1.0.3 release notes](RELEASE-v1.0.3.md)
@@ -105,6 +114,8 @@ Fixes Vanilmirth skipping the Orc Hero's Shaman Flower when the client supplies 
 - Normal actor scan frequency, the 2.85-second Caprice interval, the 3-second Chaotic Blessings interval, and the existing HP and SP settings remain unchanged.
 
 ## Known limitations and testing
+
+All 171 offline checks passed for v1.0.4, and the development installation files were verified. In-game emoticons after teleportation and actual aggro transfer still require runtime validation. Emergency healing remains immediately available in a fresh Lua VM, which cannot retain the previous Chaotic Blessings timestamp. Run `lua tests/run_v104.lua` from the source repository root for 34 targeted checks, or `lua tests/orc_flower.lua` for 11 dungeon checks.
 
 v1.0.2 passed all 86 targeted offline checks in this update and has been installed on test machine A. In-game behavior and actual aggro transfer are still awaiting runtime validation. The offline checks simulated visible targets, target transfer, rotation, mode switching, shared skill cooldowns, dungeon priorities and manual controls.
 

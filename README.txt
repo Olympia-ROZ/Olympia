@@ -1,7 +1,7 @@
-Olympia 1.0.3 | RO 樂園果凍生命體 AI | 2026-12-24
+Olympia 1.0.4 | RO 樂園果凍生命體 AI | 2026-12-29
 
-修正獸人副本的薩滿之花因近戰站位判定被略過。花仍以普攻處理。
-Fixes Vanilmirth skipping the Orc Hero's Shaman Flower. It uses normal attacks on flowers.
+主動狩獵保留護衛；換圖、瞬移後記住模式；善變與祈福獨立冷卻；瞬移後重新索敵，重載後自動善變等待 2.85 秒。171 項離線測試通過，實戰仍待驗證。
+Owner protection in active hunting, persistent mode preference, independent skill cooldowns, fresh targeting after teleportation and a 2.85-second automatic Caprice warm-up on reload. All 171 offline checks passed; in-game validation is pending.
 
 完整繁體中文安裝、設定及問題回報：README.zh-TW.md
 Complete English installation, features and troubleshooting: README.en.md
@@ -25,7 +25,7 @@ Quick installation
 4. To roll back, toggle /hoai back to the official AI, or close the game and restore your backup.
 
 模式切換 / Mode switching
-預設護衛模式，Alt+T 一次跟隨，0.5 秒內兩次切換主動狩獵，再雙擊切回護衛。兩種模式共用技能冷卻。
-Bodyguard mode is the default. Use Alt+T once to follow, or twice in under 0.5 seconds to toggle active hunting and back. Both modes share skill cooldowns.
+預設護衛模式，Alt+T 一次跟隨，0.5 秒內兩次切換主動狩獵，再雙擊切回護衛。兩種模式均護主，選擇可跨圖保存，善變 2.85 秒和祈福 3 秒分開計時。
+Bodyguard mode is the default. Use Alt+T once to follow or twice in under 0.5 seconds to toggle active hunting. Both modes protect the owner and the preference persists across map changes. Caprice and Chaotic Blessings have independent 2.85-second and 3-second cooldowns.
 
 LOG 預設關閉 / Diagnostic logs are disabled by default.
